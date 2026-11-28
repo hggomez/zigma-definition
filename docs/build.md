@@ -1,7 +1,8 @@
 # Build del proyecto
 
 Los comandos del framework se ejecutan desde la raíz; los de AIDA, desde
-`examples/aida/`. Usá la versión de Zig indicada en
+`examples/aida/`, y los de Supermercado, desde `examples/supermercado/`.
+Usá la versión de Zig indicada en
 `minimum_zig_version` de `build.zig.zon`.
 
 ## Cómo leer el build
@@ -59,6 +60,18 @@ ejemplo crea sus módulos privados usando la dependencia `zigma_definition` y ll
 a `addAppFromDep`, `addMigrationsFromDep` y `addRuntimeFromDep`. Las suites del framework
 crean sus fixtures por separado; AIDA reutiliza sus módulos nativos en sus pruebas.
 `aida`, `aida_rest` y `aida_postgres` no son módulos publicados por la biblioteca.
+
+`zigma_postgres_transaction` publica los helpers transaccionales y el tipo de
+aislamiento compartido por CRUD y libpq. Se puede importar sin REST ni libpq;
+`zigma_postgres_crud` reexporta su API para consumidores que ya usan el repositorio.
+
+La API tipada también se obtiene de `zigma_postgres_crud`: publica `Codec(T)`,
+`defineCodecs`, los codecs comunes y `Repository(Model)`. El método
+`repository.typed(allocator, codecs)` crea la sesión. `src/postgres/typed.zig` y
+`src/postgres/codecs.zig` son implementaciones internas; el consumidor no necesita
+registrar módulos adicionales para ellas. Usar la sesión con un driver de pruebas
+no requiere libpq. La referencia está en
+[Repositorio PostgreSQL tipado](../DOCS.md#repositorio-postgresql-tipado).
 
 `Modules` y `Artifacts` agrupan referencias a nodos ya creados para reutilizarlos.
 Los archivos de `build/` son auxiliares del programa de build; no son nuevos módulos
@@ -126,6 +139,61 @@ son separadas y usan PostgreSQL descartable; la última también requiere Liquib
 `test-migrations` incluye la aceptación desde un paquete independiente: rechaza SQL
 que produce un catálogo incorrecto, conserva su historial y luego acepta el draft
 corregido. El caso usa un directorio de historial propio, con espacios en su ruta.
+
+### Pruebas de persistencia y sesiones tipadas
+
+Los comandos siguientes permiten ejecutar cada frontera por separado. Los nombres
+se resuelven en el paquete desde el cual se invoca `zig build`:
+
+| Directorio | Comando | Cobertura | Requisitos adicionales |
+| --- | --- | --- | --- |
+| Raíz | `zig build test-model` | Tipos derivados y contrato del modelo, con rechazos de compilación. | Ninguno. |
+| Raíz | `zig build test-postgres-typed` | Lectura y CRUD tipados, PK compuesta, codecs, SQL propio, memoria, bloqueos, transacciones y rechazos de compilación. | Ninguno; usa drivers de prueba. |
+| Raíz | `zig build test-transaction` | Helpers sobre conexiones, aislamiento, reintentos y opciones rechazadas al compilar. | Ninguno; usa conexiones de prueba. |
+| Raíz | `zig build test-postgres -Dlibpq-prefix=...` | SQL y transacciones contra PostgreSQL descartable. | Docker y libpq. |
+| Raíz | `zig build test-rest-postgres -Dlibpq-prefix=...` | Contrato CRUD HTTP y valores persistidos, además de checks del runtime. | Docker, libpq y Python. |
+| `examples/supermercado/` | `zig build test-cashier-typed` | Integración de la sesión con codecs, caja, publicación y errores HTTP del consumidor. | Ninguno; no conecta a una base. |
+| `examples/supermercado/` | `zig build test-cashier-postgres -- ...` | Caja con PostgreSQL real, escrituras parciales, concurrencia entre backends e IDs. | Docker, libpq, Python, Java, Liquibase y driver JDBC. |
+
+`test-postgres-typed` agrupa las suites `test/postgres_typed*_test.zig` y los casos
+`typed_*` registrados en `typed_postgres_compile_error_cases` de `build/tests.zig`.
+`test-transaction` reúne `postgres_transaction_test.zig`,
+`postgres_transaction_options_test.zig` y sus rechazos. Ambos pasos dependen solo
+del compilador y están incluidos en `test` y, por transitividad, en `test-local`.
+Una compilación rechazada cuenta como correcta únicamente cuando coincide con el
+diagnóstico esperado; no basta con que falle por cualquier motivo.
+
+Las suites de Supermercado pertenecen a su propio build: el `test` raíz delega AIDA,
+pero no ejecuta las pruebas de caja. Desde `examples/supermercado/` se pueden aislar
+`test-postgres-codecs`, `test-cashier-typed-service`, `test-cashier-typed-http` y
+`test-cashier-errors` y `test-cashier-serializable`; su comando `test` incluye
+`test-cashier-typed`. Las integraciones de caja verifican también reintentos durante
+INSERT y COMMIT, agotamiento y conservación del corte ante publicaciones concurrentes.
+
+Ejemplos de ejecución, cada bloque desde el directorio indicado:
+
+```sh
+# Raíz del framework, sin servicios:
+zig build test-model --summary all
+zig build test-postgres-typed --summary all
+zig build test-transaction --summary all
+```
+
+```sh
+# examples/supermercado/, sin servicios:
+zig build test-cashier-typed --summary all
+
+# Desde el mismo directorio, integración real en macOS/Homebrew:
+zig build test-cashier-postgres -- --with-libpq \
+  --libpq-prefix=/opt/homebrew/opt/libpq \
+  --liquibase=/ruta/a/liquibase --jdbc-classpath=/ruta/al/postgresql.jar -v
+```
+
+Las opciones después de `--` se pasan al runner Python del consumidor. Esta suite
+usa PostgreSQL `18.4-alpine3.24` y Liquibase 5.0.4, empaqueta el framework y la app,
+crea una base descartable y limpia sus procesos y contenedor. No modifica el
+historial del checkout. La [guía del ejemplo](../examples/supermercado/README.md)
+detalla los escenarios de caja y sus dependencias.
 
 ## Example app
 
@@ -203,6 +271,9 @@ Módulos principales publicados por `build.zig`:
 - `zigma` → `src/core/zigma.zig` (exported; leaf)
 - `zigma_json` → `src/json.zig` (exportado; recibe Model y utiliza std.json)
 - `zigma_rest` → `src/rest/api.zig` (API compartida)
+- `zigma_postgres_crud` → `src/postgres/crud.zig` (CRUD textual y sesión tipada)
+- `zigma_postgres_transaction` → `src/postgres/transaction.zig` (helpers e aislamiento)
+- `zigma_postgres_libpq` → `src/postgres/libpq.zig` (driver opcional; requiere libpq)
 
 `addApp` / `addAppFromDep` se implementan en `build/app.zig` y se reexportan desde
 `build.zig`. Los llama el build del **consumidor**, no el `build()` raíz del framework.

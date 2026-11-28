@@ -9,6 +9,7 @@ pub const Modules = struct {
     json: *std.Build.Module,
     rest: *std.Build.Module,
     postgres_crud: *std.Build.Module,
+    postgres_transaction: *std.Build.Module,
     std_http: *std.Build.Module,
     postgres_ddl: *std.Build.Module,
     postgres_executor_ddl: *std.Build.Module,
@@ -47,6 +48,14 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         },
     });
 
+    // Una sola identidad para IsolationLevel en el helper, CRUD y libpq.
+    // También permite usar transacciones sin importar el generador REST/CRUD.
+    const postgres_transaction_mod = b.addModule("zigma_postgres_transaction", .{
+        .root_source_file = b.path("src/postgres/transaction.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const postgres_crud_mod = b.addModule("zigma_postgres_crud", .{
         .root_source_file = b.path("src/postgres/crud.zig"),
         .target = target,
@@ -54,6 +63,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .imports = &.{
             .{ .name = "zigma", .module = zigma_mod },
             .{ .name = "zigma_rest", .module = rest_mod },
+            .{ .name = "zigma_postgres_transaction", .module = postgres_transaction_mod },
         },
     });
 
@@ -137,6 +147,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .imports = &.{
             .{ .name = "zigma_postgres_executor_ddl", .module = postgres_executor_ddl_mod },
             .{ .name = "libpq", .module = postgres_libpq_bindings_mod },
+            .{ .name = "zigma_postgres_transaction", .module = postgres_transaction_mod },
         },
     });
 
@@ -145,6 +156,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .json = zigma_json_mod,
         .rest = rest_mod,
         .postgres_crud = postgres_crud_mod,
+        .postgres_transaction = postgres_transaction_mod,
         .std_http = std_http_mod,
         .postgres_ddl = postgres_ddl_mod,
         .postgres_executor_ddl = postgres_executor_ddl_mod,

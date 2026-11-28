@@ -9,7 +9,7 @@ Do not scan the repo. Open only the files listed for the task. Design rules, TDD
 | Adopción en una aplicación nueva | `docs/new-application.md`, `build/app.zig`, `build/runtime.zig`, `build/modules.zig`, `build.zig.zon` |
 | API pública del núcleo | `src/core/zigma.zig` (reexporta las implementaciones; no importa generadores) |
 | Tipos de dominio / records / campos / merge | `src/core/records.zig`, `test/aida_test.zig`, `test/model_nullability_test.zig` |
-| Entidades / PK, UK y FK / metadatos de reglas | `src/core/entities.zig`, `test/aida_test.zig` |
+| `entityDefinition` / PK, UK y FK / metadatos de reglas | `src/core/entities.zig`, `test/concrete_entity_test.zig`, `test/aida_test.zig`, `test/compile_errors/entity_definition_*.zig`, `build/tests.zig` |
 | Tipos concretos / registro Type + definition | `src/core/entities.zig`, `src/core/model.zig`, `test/concrete_entity_test.zig`, `test/compile_errors/fixtures/concrete_entities.zig`, `test/integration/concrete_entities_review.md` |
 | Framework / Model.info / tipos derivados | `src/core/model.zig`, `test/system_model_test.zig`, `test/model_consumers_test.zig` |
 | Helpers internos de nombres | `src/core/names.zig` |
@@ -18,6 +18,9 @@ Do not scan the repo. Open only the files listed for the task. Design rules, TDD
 | Example application (frontend, backend, migrations, own `build.zig`) | `examples/aida/` |
 | Supermercado: MER, tipos y cálculo comercial | `examples/supermercado/README.md`, `examples/supermercado/build.zig`, `examples/supermercado/build.zig.zon`, `examples/supermercado/build/tests.zig`, `examples/supermercado/test/model_test.zig`, `examples/supermercado/test/pricing_test.zig`, `examples/supermercado/test/postgres_test.zig`, `examples/supermercado/test/compile_errors/`, `examples/supermercado/src/supermercado.zig`, `examples/supermercado/src/system.zig`, `examples/supermercado/src/postgres.zig`, `examples/supermercado/src/pricing.zig` |
 | Supermercado: composición CRUD, frontend y migraciones | `examples/supermercado/README.md`, `examples/supermercado/build/tests.zig`, `examples/supermercado/build/modules.zig`, `examples/supermercado/build/application.zig`, `examples/supermercado/src/rest.zig`, `examples/supermercado/src/instant.zig`, `examples/supermercado/src/instant_wire.zig`, `examples/supermercado/db/`, `examples/supermercado/test/rest_test.zig`, `examples/supermercado/test/fixtures/validation_repository.zig`, `examples/supermercado/test/integration/frontend_test.mjs`, `examples/supermercado/test/integration/application_test.py` |
+| Extensión REST / políticas CRUD / transacciones | `test/rest_extension_test.zig`, `test/postgres_transaction_test.zig`, `test/compile_errors/rest_policy_*.zig`, `test/compile_errors/rest_extension_*.zig`, `test/compile_errors/fixtures/rest_extension.zig`, `build/tests.zig`, `src/rest/api.zig`, `src/rest/types.zig`, `src/rest/compose.zig`, `src/postgres/transaction.zig`, `src/postgres/crud.zig`, `src/postgres/libpq.zig` |
+| Aislamiento / reintentos SERIALIZABLE | `src/postgres/transaction.zig`, `src/postgres/libpq.zig`, `src/postgres/crud.zig`, `src/postgres/typed.zig`, `build/modules.zig`, `build/tests.zig`, `test/postgres_transaction_options_test.zig`, `test/postgres_transaction_integration_test.zig`, `test/compile_errors/transaction_*.zig`, `test/compile_errors/fixtures/transaction_options.zig`, `DOCS.md` |
+| Supermercado: servicio de caja | `examples/supermercado/README.md`, `examples/supermercado/build/tests.zig`, `examples/supermercado/src/cashier.zig`, `examples/supermercado/src/cashier_calendar.zig`, `examples/supermercado/src/cashier_http.zig`, `examples/supermercado/src/domain_rest.zig`, `examples/supermercado/src/validation_context.zig`, `examples/supermercado/src/cashier_sequences.sql`, `examples/supermercado/db/changes/000002_cashier_ids.sql`, `examples/supermercado/test/cashier_policy_test.zig`, `examples/supermercado/test/cashier_typed_test.zig`, `examples/supermercado/test/cashier_typed_http_test.zig`, `examples/supermercado/test/cashier_error_test.zig`, `examples/supermercado/test/postgres_codec_test.zig`, `examples/supermercado/test/fixtures/typed_cashier.zig`, `examples/supermercado/test/integration/cashier_test.py`, `examples/supermercado/test/integration/application_test.py`, `examples/supermercado/test/rest_test.zig`, `src/server.zig` |
 | Positive tests (runtime + comptime asserts) | `test/aida_test.zig` |
 | Expected compile failures | `test/compile_errors/<case>.zig` **and** the matching entry in `compile_error_cases` in `build/tests.zig` |
 | JSON stringify of record instances / schema | `src/json.zig` + `test/json_test.zig` (+ `test/tiny_system.zig` for the non-aida contract) |
@@ -57,11 +60,12 @@ Los helpers compartidos entre archivos del núcleo no se reexportan.
 | --- | --- | --- |
 | `TypeDef` / `common_type_defs` | `records.zig` | Tipo de dominio no opcional; tipos base `text`, `integer`, `boolean` |
 | `defineTypes` | `records.zig` | Valida la colección de tipos en su declaración |
-| `record` | `records.zig` | Valida una Def y conserva su tipo literal |
+| `record` | `records.zig` | Valida una definición de campos y conserva su tipo literal; record reutilizable o independiente de una entidad |
 | `RecordInstanceType` | `records.zig` | Instancia con `T` o `?T` según el record, sin restricciones de entidad |
 | `RecordInfoOf` / `completeRecord` | `records.zig` | Def → Info; explicita defaults de campos |
 | `FieldInfo` | `records.zig` | Forma normalizada de un campo |
 | `merge` / `Merged` | `records.zig` | Combina structs: gana el último valor; orden de primera aparición |
+| `entityDefinition` | `entities.zig` | Valida dominios, campos y restricciones locales en la declaración; conserva el valor y su tipo literal sin normalizar |
 | `Entity` | `entities.zig` | Definición → tipo concreto de fila, con dominios validados y nulabilidad efectiva; independiente de Framework |
 | `defineEntities` | `entities.zig` | Valida registros Type + definition y destinos de FK hacia PK o UK completas |
 | `extractPk` / `mergePk` | `entities.zig` | Extrae campos PK / combina claves sin duplicados |
@@ -71,9 +75,21 @@ Los helpers compartidos entre archivos del núcleo no se reexportan.
 
 Field Def properties: `type` (required, name in `type_defs`), optional `label`, `nullable`, `is_name` (**only `true`**), `description`. Entity Def: required `fields` + `pk`; optional `fks`, `uks`, `rules`. Fk `fields`: name list (same names) or source→target map. Fk target is a **string** entity name. Cada regla declara una lista `fields`; su binding y ejecución automática siguen fuera del núcleo.
 
-Las cuatro piezas de AIDA son `docente` (record), `docente_def` (definición),
-`Docente = Entity(type_defs, docente_def)` (tipo de datos) y
-`entity_defs.docentes = .{ .Type = Docente, .definition = docente_def }` (registro).
+Declarar entidades con `entityDefinition(type_defs, .{ .fields = ..., .pk = ... })`.
+Preferir campos inline en `.fields` cuando solo pertenecen a esa entidad; la composición
+con `merge` y `extractPk` también puede ir directamente ahí. Separar un `record` cuando
+se reutilizan sus campos o se necesita una descripción de datos independiente de una entidad.
+AIDA conserva `docente` y `materia` porque aportan campos a `asignacion`; `cargo` y
+`asignacion` son records independientes. Las demás entidades de AIDA y las ocho de
+Supermercado usan campos inline. `record_defs` de AIDA reúne los records separados y
+`*_def.fields` para las entidades compactas.
+
+En el caso compartido, `docente` es el record, `docente_def` es la definición validada
+con `entityDefinition`, `Docente = Entity(type_defs, docente_def)` es el tipo de datos y
+`entity_defs.docentes = .{ .Type = Docente, .definition = docente_def }` es el registro.
+`entityDefinition` no completa defaults ni impone la nulabilidad de la PK; eso ocurre
+al normalizar la entidad. `Entity` reutiliza su validación local y genera la fila;
+`defineEntities` comprueba los destinos de FK con el registro completo.
 `Model.Row("docentes") == Docente`. `Model.info` solo contiene metadatos serializables;
 los tipos no llevan campos ni declaraciones de metadatos. `extractPk` y `completeEntity`
 reciben definiciones. `defineEntity` fue retirado, sin alias.

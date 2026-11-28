@@ -32,7 +32,8 @@ CLAUDE.md y valen acá, adaptados al lenguaje.
 * `docs/`: guías de build, ejecución del ejemplo, frontend, vocabulario, validadores REST tipados y bindings de reglas pendientes.
 * `src/core/zigma.zig`: entrada pública del descriptor y modelo normalizado (módulo
   `zigma`). Reexporta `records.zig` (dominios, campos y records), `entities.zig`
-  (tipos concretos `Entity`, claves, relaciones y reglas declaradas) y `model.zig`
+  (definiciones validadas con `entityDefinition`, tipos concretos `Entity`, claves,
+  relaciones y reglas declaradas) y `model.zig`
   (`Framework`, registro de tipos y tipos derivados).
   `names.zig` contiene los helpers internos de nombres. El núcleo no conoce ningún
   sistema concreto ni importa generadores; `docs/zigma.md` explica cómo recorrerlo.
@@ -63,15 +64,29 @@ CLAUDE.md y valen acá, adaptados al lenguaje.
   por los ejemplos y usado como fixture de tests.
 * `examples/aida/`: app de ejemplo que depende del paquete; `src/system.zig` expone el
   contrato para el frontend WASM que compone `build.zig`.
-* `examples/supermercado/`: consumidor independiente con ocho entidades del MER,
-  frontend WASM, API CRUD con validaciones por fila e historial propio `db/`.
-  `build/modules.zig` comparte módulos nativos; `build/application.zig` compone los
-  helpers públicos del framework. `test` reúne 43 pruebas Zig, cuatro rechazos y schema;
-  `test-local` agrega Node y Python, sin servicios. `test-application` permite activar
-  libpq y PostgreSQL real en Docker. Las descripciones están en español.
-  `src/instant.zig` comparte calendario entre pricing y codecs REST. Los importes son
-  centavos enteros; los instantes públicos, UTC con milisegundos. El flujo transaccional
-  de caja y la inmutabilidad comercial quedan para la siguiente etapa.
+* `examples/supermercado/`: consumidor con ocho entidades, frontend genérico, CRUD
+  protegido y servicio transaccional de caja. `src/rest.zig` compone políticas y acciones;
+  `domain_rest.zig` conserva codecs y validadores; `cashier_http.zig`, `cashier.zig` y
+  `cashier_calendar.zig` separan HTTP, casos de uso y calendario. Caja recibe una sesión
+  tipada del framework; `postgres.zig` declara sus codecs de persistencia.
+  Caja/publicación usan SERIALIZABLE con tres intentos mediante transactionOptions.
+  Apertura/publicación ordenan versiones con un bloqueo breve; la apertura lee ambos
+  historiales para detectar cortes obsoletos mediante SSI. Cada carrito usa bloqueo
+  de fila para cambios/cierre; agotar 40001 produce HTTP 503 transaction_conflict.
+  `db/changes/000002_cashier_ids.sql` instala secuencias respetando IDs existentes;
+  el baseline original se conserva y un init nuevo incluye también las secuencias.
+  `test` reúne 72 pruebas Zig, cuatro rechazos y schema; `test-cashier-typed` agrupa
+  los 25 casos de sesiones tipadas y reintentos. `test-local` agrega Node y
+  Python. `test-cashier-postgres` ejecuta 29 escenarios reales con dos backends y Docker.
+  La pantalla de caja, la cancelación pública y el pago externo quedan para después.
+* `src/rest/compose.zig`: `ComposeApi` combina CRUD con un prefijo de acciones; contextos
+  compatibles, límites compartidos y sin redispatch. `ApiWithOptions` en `api.zig`
+  controla métodos por entidad y publica la política en `Route.methods`.
+* `src/postgres/transaction.zig`: módulo `zigma_postgres_transaction`, reexportado por
+  CRUD; `withTransaction` conserva un intento, `withTransactionOptions` elige el
+  aislamiento y reintenta únicamente PostgresError/40001 con serializable explícito.
+  `max_attempts` incluye el primero; un rollback fallido impide reintentar. libpq
+  comparte `IsolationLevel` y expone `beginWithIsolation` sin alterar la sesión.
 * `examples/aida/src/postgres.zig`: mappings y proyección PostgreSQL compartida de AIDA.
 * `examples/aida/src/rest.zig`: codecs y validadores de negocio de AIDA para REST.
 * `src/runtime/launcher.zig`: lanzador genérico para macOS/Linux; sirve el frontend,
@@ -160,9 +175,17 @@ CLAUDE.md y valen acá, adaptados al lenguaje.
 
 ## Decisiones de diseño
 
-* Las definiciones son valores comptime anónimos (structs literales); el equivalente del
-  `satisfies` es `zigma.record(type_defs, .{...})`, que valida y devuelve el valor sin
-  cambiarlo, conservando su tipo literal exacto (qué propiedades están presentes).
+* Las definiciones son valores comptime anónimos (structs literales). `zigma.record`
+  valida una definición de campos y `zigma.entityDefinition(type_defs, definition)`
+  valida dominios, campos y restricciones locales de una entidad. Ambos cumplen el papel
+  de `satisfies`: devuelven el valor sin cambiarlo y conservan su tipo literal exacto
+  (qué propiedades están presentes), sin completar defaults ni imponer PK no-null.
+* Preferir `entityDefinition(type_defs, .{ .fields = .{...}, .pk = ... })` cuando los
+  campos solo se usan en esa entidad. `merge` y `extractPk` pueden componer `.fields`
+  directamente. Declarar un `record` separado cuando se reutilizan sus campos o cuando
+  describe datos independientes de una entidad. AIDA conserva `docente` y `materia`
+  para componer `asignacion`, y los records independientes `cargo` y `asignacion`;
+  las demás entidades de AIDA y las ocho de Supermercado usan campos inline.
 * Criterio DevXP: los controles se agregan si ayudan al que define un sistema con la
   librería a encontrar antes el problema, en el lugar donde está el error. Por eso
   `defineTypes(.{...})` valida la colección de tipos en el punto de declaración (acepta
@@ -172,7 +195,9 @@ CLAUDE.md y valen acá, adaptados al lenguaje.
   en la firma, la cota se impone con estos chequeos.
 * De la definición se derivan los tipos estáticos con funciones comptime
   (`Entity`, `RecordInstanceType`, `RecordInfoOf`, etc.): los campos se escriben una sola vez.
-  `Entity(type_defs, definition)` devuelve un struct de datos sin defaults ni metadatos.
+  `Entity(type_defs, definition)` reutiliza la validación de `entityDefinition` y devuelve
+  un struct de datos sin defaults ni metadatos. Sigue aceptando definiciones literales
+  sin pasar antes por `entityDefinition`; ese helper permite validarlas al declararlas.
   El registro asocia nombres plurales con `.Type` y `.definition`; `Framework` comprueba
   la identidad exacta y `Model.Row` devuelve el tipo registrado. Records y definiciones
   siguen siendo valores descriptivos; `Model.info` no contiene tipos Zig.
@@ -180,9 +205,10 @@ CLAUDE.md y valen acá, adaptados al lenguaje.
   (`is_name: false`, `nullable: true`, label derivado del nombre con `_`→espacio,
   fks siempre en forma de mapa origen→destino, pk deduplicada).
 * Las fks referencian la entidad destino **por nombre** (string): serializable y permite
-  fks circulares y reflexivas. Chequeo local en `Entity` (campos origen, pk, uks y reglas);
-  chequeo global en `defineEntities` (entidad destino existe, campos destino son su pk
-  completa o una de sus uks). Los errores son `@compileError` con mensajes diseñados.
+  fks circulares y reflexivas. Chequeo local en `entityDefinition`, reutilizado por
+  `Entity` (campos origen, pk, uks y dependencias de reglas); chequeo global en
+  `defineEntities` (entidad destino existe, campos destino son su pk completa o una de
+  sus uks). Los errores son `@compileError` con mensajes diseñados.
 * En vez del spread de TypeScript: `zigma.merge(.{a, b})` para records y colecciones de
   tipos (dedup por nombre, gana el último, orden de primera aparición) y
   `zigma.mergePk(.{pk1, pk2})` para pks (dedup preservando orden). La concatenación con

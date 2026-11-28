@@ -1,6 +1,7 @@
 //! Adaptador bloqueante mínimo de libpq para DDL y CRUD PostgreSQL parametrizado.
 
 const std = @import("std");
+pub const IsolationLevel = @import("zigma_postgres_transaction").IsolationLevel;
 // El paso translate-c de Zig genera `libpq` a partir de postgres_libpq.h.
 // Mantener las declaraciones C detrás de este alias evita exponer los detalles
 // de sus punteros al resto del framework.
@@ -120,6 +121,20 @@ pub const Connection = struct {
 
     /// Inicia una transacción solo cuando libpq informa que la conexión está inactiva.
     pub fn begin(self: *Connection) Error!void {
+        return self.beginStatement("BEGIN");
+    }
+
+    /// El aislamiento pertenece únicamente a esta transacción; no modifica la sesión.
+    pub fn beginWithIsolation(self: *Connection, isolation: IsolationLevel) Error!void {
+        return self.beginStatement(switch (isolation) {
+            .read_uncommitted => "BEGIN ISOLATION LEVEL READ UNCOMMITTED",
+            .read_committed => "BEGIN ISOLATION LEVEL READ COMMITTED",
+            .repeatable_read => "BEGIN ISOLATION LEVEL REPEATABLE READ",
+            .serializable => "BEGIN ISOLATION LEVEL SERIALIZABLE",
+        });
+    }
+
+    fn beginStatement(self: *Connection, sql: [:0]const u8) Error!void {
         // La validación centralizada del handle también detecta una conexión
         // que se perdió después de haberse establecido correctamente.
         const handle = try self.connectedHandle();
@@ -129,9 +144,9 @@ pub const Connection = struct {
             return error.TransactionAlreadyActive;
 
         // El resultado de BEGIN debe reemplazar los diagnósticos de operaciones anteriores.
-        self.clearLastError();
+        self.clearDiagnostic();
         // Un literal de string ya termina en centinela, como requiere el helper.
-        try self.execTerminated(handle, "BEGIN", .replace);
+        try self.execTerminated(handle, sql, .replace);
     }
 
     /// Ejecuta SQL confiable. `PQexec` admite múltiples sentencias.
@@ -159,8 +174,35 @@ pub const Connection = struct {
         sql: []const u8,
         parameters: []const ?[]const u8,
     ) Error!QueryResult {
-        // `queryParams` es la única primitiva de transporte CRUD: la estructura SQL
-        // es un string y cada valor no confiable es un elemento separado.
+        const result = try self.runParams(sql, parameters);
+        defer c.PQclear(result);
+        if (c.PQresultStatus(result) != c.PGRES_TUPLES_OK) {
+            try self.rememberResultError(self.handle.?, result, .replace);
+            return error.PostgresError;
+        }
+        return copyQueryResult(allocator, result);
+    }
+
+    /// Ejecuta parámetros separados del SQL y descarta tanto filas como la
+    /// confirmación de un comando sin RETURNING (incluye SELECT de bloqueos).
+    pub fn execParams(
+        self: *Connection,
+        _: std.mem.Allocator,
+        sql: []const u8,
+        parameters: []const ?[]const u8,
+    ) Error!void {
+        const result = try self.runParams(sql, parameters);
+        defer c.PQclear(result);
+        const status = c.PQresultStatus(result);
+        if (status != c.PGRES_COMMAND_OK and status != c.PGRES_TUPLES_OK) {
+            try self.rememberResultError(self.handle.?, result, .replace);
+            return error.PostgresError;
+        }
+    }
+
+    /// El llamador posee PGresult y debe liberarlo con PQclear aun ante errores
+    /// de PostgreSQL. Los parámetros solo se prestan hasta que PQexecParams vuelve.
+    fn runParams(self: *Connection, sql: []const u8, parameters: []const ?[]const u8) Error!*c.PGresult {
         const handle = try self.connectedHandle();
         if (std.mem.indexOfScalar(u8, sql, 0) != null)
             return error.SqlContainsNul;
@@ -213,20 +255,7 @@ pub const Connection = struct {
                 return error.OutOfMemory;
             return error.PostgresError;
         };
-        // Cada PGresult no-null debe tener su PQclear, sin importar su estado
-        // ni si falla la copia posterior del resultado.
-        defer c.PQclear(result);
-
-        // Todas las sentencias CRUD usan RETURNING o SELECT: un resultado exitoso
-        // debe contener tuplas, no solo indicar que terminó el comando.
-        if (c.PQresultStatus(result) != c.PGRES_TUPLES_OK) {
-            self.rememberResultError(handle, result, .replace) catch
-                return error.OutOfMemory;
-            return error.PostgresError;
-        }
-        // Los punteros a celdas de libpq duran hasta PQclear; se realiza una copia
-        // profunda antes de que corra la limpieza diferida.
-        return copyQueryResult(allocator, result);
+        return result;
     }
 
     pub fn commit(self: *Connection) Error!void {

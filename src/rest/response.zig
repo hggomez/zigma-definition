@@ -8,7 +8,7 @@ const validation = @import("validation.zig");
 const Response = types.Response;
 const BusinessRuleViolation = validation.BusinessRuleViolation;
 
-fn jsonResponse(allocator: std.mem.Allocator, status: u16, value: anytype) !Response {
+pub fn jsonResponse(allocator: std.mem.Allocator, status: u16, value: anytype) !Response {
     // El writer con allocator produce un cuerpo contiguo y transfiere su memoria
     // a Response. Después se pueden descartar los datos temporales de la solicitud.
     var output: std.Io.Writer.Allocating = .init(allocator);

@@ -22,7 +22,7 @@ pub fn addSteps(
     addPostgresTests(b, target, optimize, modules, aida, liquibase_bin);
 }
 
-const UnitSteps = struct { all: *std.Build.Step, model: *std.Build.Step };
+const UnitSteps = struct { all: *std.Build.Step, model: *std.Build.Step, rest_extension: *std.Build.Step, transactions: *std.Build.Step, typed_postgres: *std.Build.Step };
 
 // addTest declara la compilación de tests; addRunArtifact agrega su ejecución.
 // Este helper comparte esa mecánica; cada suite declara sus imports explícitos.
@@ -122,6 +122,22 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         .{ .name = "zigma_rest", .module = modules.rest },
     });
 
+    const extension = b.step("test-rest-extension", "Probar políticas CRUD y composición de acciones propias");
+    const run_extension = addTestRun(b, target, optimize, "test/rest_extension_test.zig", &.{
+        .{ .name = "zigma", .module = modules.zigma },
+        .{ .name = "zigma_rest", .module = modules.rest },
+    });
+    extension.dependOn(&run_extension.step);
+    const transactions = b.step("test-transaction", "Probar aislamiento, reintentos, confirmación y propiedad de transacciones");
+    const run_transactions = addTestRun(b, target, optimize, "test/postgres_transaction_test.zig", &.{
+        .{ .name = "zigma_postgres_crud", .module = modules.postgres_crud },
+    });
+    transactions.dependOn(&run_transactions.step);
+    const run_transaction_options = addTestRun(b, target, optimize, "test/postgres_transaction_options_test.zig", &.{
+        .{ .name = "zigma_postgres_crud", .module = modules.postgres_crud },
+    });
+    transactions.dependOn(&run_transaction_options.step);
+
     const run_typed_validation_tests = addTestRun(b, target, optimize, "test/typed_business_validation_test.zig", &.{
         .{ .name = "zigma", .module = modules.zigma },
         .{ .name = "zigma_rest", .module = modules.rest },
@@ -134,6 +150,15 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         .{ .name = "zigma_rest", .module = modules.rest },
         .{ .name = "zigma_postgres_crud", .module = modules.postgres_crud },
     });
+
+    const typed_postgres = b.step("test-postgres-typed", "Probar CRUD tipado, SQL propio, bloqueos y transacciones");
+    for ([_][]const u8{ "postgres_typed_test.zig", "postgres_typed_crud_test.zig", "postgres_typed_query_test.zig", "postgres_typed_transaction_test.zig" }) |file| {
+        const run_typed_postgres = addTestRun(b, target, optimize, b.fmt("test/{s}", .{file}), &.{
+            .{ .name = "zigma", .module = modules.zigma },
+            .{ .name = "zigma_postgres_crud", .module = modules.postgres_crud },
+        });
+        typed_postgres.dependOn(&run_typed_postgres.step);
+    }
 
     const run_context_tests = addTestRun(b, target, optimize, "test/validation_context_test.zig", &.{
         .{ .name = "zigma", .module = modules.zigma },
@@ -164,8 +189,11 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     test_step.dependOn(&run_postgres_migration_tool_tests.step);
     test_step.dependOn(&run_liquibase_runner_tests.step);
     test_step.dependOn(&run_rest_tests.step);
+    test_step.dependOn(extension);
+    test_step.dependOn(transactions);
     test_step.dependOn(&run_typed_validation_tests.step);
     test_step.dependOn(&run_postgres_crud_tests.step);
+    test_step.dependOn(typed_postgres);
     test_step.dependOn(&run_context_tests.step);
     // El consumidor es dueño de sus suites y del snapshot aceptado.
     const aida_tests = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "test" });
@@ -175,7 +203,7 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     aida_tests.has_side_effects = true;
     test_step.dependOn(&aida_tests.step);
 
-    return .{ .all = test_step, .model = model_test_step };
+    return .{ .all = test_step, .model = model_test_step, .rest_extension = extension, .transactions = transactions, .typed_postgres = typed_postgres };
 }
 
 fn addLauncherTests(b: *std.Build, aida: AidaArtifacts) *std.Build.Step {
@@ -293,6 +321,7 @@ fn addPostgresTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
                 .{ .name = "zigma_postgres_ddl", .module = modules.postgres_ddl },
                 .{ .name = "zigma_postgres_executor_ddl", .module = modules.postgres_executor_ddl },
                 .{ .name = "zigma_postgres_libpq", .module = modules.postgres_libpq },
+                .{ .name = "zigma_postgres_crud", .module = modules.postgres_crud },
             },
         }),
     });
@@ -423,7 +452,7 @@ fn addPostgresTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
 }
 
 fn addCompileErrors(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, modules: Modules, aida: AidaArtifacts, steps: UnitSteps) void {
-    for (compile_error_cases ++ model_compile_error_cases ++ entity_compile_error_cases) |case| {
+    for (compile_error_cases ++ model_compile_error_cases ++ entity_compile_error_cases ++ extension_compile_error_cases ++ transaction_compile_error_cases ++ typed_postgres_compile_error_cases) |case| {
         const case_obj = b.addObject(.{
             .name = case.file[0 .. case.file.len - 4],
             .root_module = b.createModule(.{
@@ -436,11 +465,21 @@ fn addCompileErrors(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
                     .{ .name = "zigma_postgres_ddl", .module = modules.postgres_ddl },
                     .{ .name = "zigma_postgres_migrations", .module = modules.postgres_migrations },
                     .{ .name = "zigma_rest", .module = modules.rest },
+                    .{ .name = "zigma_postgres_crud", .module = modules.postgres_crud },
                 },
             }),
         });
         case_obj.expect_errors = .{ .contains = case.expected };
         steps.all.dependOn(&case_obj.step);
+        for (extension_compile_error_cases) |extension_case| {
+            if (std.mem.eql(u8, case.file, extension_case.file)) steps.rest_extension.dependOn(&case_obj.step);
+        }
+        for (transaction_compile_error_cases) |transaction_case| {
+            if (std.mem.eql(u8, case.file, transaction_case.file)) steps.transactions.dependOn(&case_obj.step);
+        }
+        for (typed_postgres_compile_error_cases) |typed_case| {
+            if (std.mem.eql(u8, case.file, typed_case.file)) steps.typed_postgres.dependOn(&case_obj.step);
+        }
         for (model_compile_error_cases ++ entity_compile_error_cases) |model_case| {
             if (std.mem.eql(u8, case.file, model_case.file))
                 steps.model.dependOn(&case_obj.step);
@@ -469,6 +508,30 @@ fn at(comptime file: []const u8) []const u8 {
 /// que controlamos y por eso son estables, se usa el mensaje completo; para los
 /// nativos se usa `at` (ver arriba).
 const CompileErrorCase = struct { file: []const u8, expected: []const u8 };
+
+// Los casos nativos comprueban antes la existencia del método en el fixture:
+// un error de API ausente no satisface el rechazo del literal o llamada inválida.
+// El sufijo exige el error concreto para no aceptar una nota "called at comptime".
+const typed_postgres_compile_error_cases = [_]CompileErrorCase{
+    .{ .file = "typed_transaction_zero_attempts.zig", .expected = "transaction options: max_attempts must be at least 1" },
+    .{ .file = "typed_transaction_retry_read_committed.zig", .expected = "transaction options: retries require explicit serializable isolation" },
+    .{ .file = "typed_get_missing_key.zig", .expected = at("typed_get_missing_key.zig") ++ "error: missing struct field: item_id" },
+    .{ .file = "typed_insert_missing_field.zig", .expected = at("typed_insert_missing_field.zig") ++ "error: missing struct field: label" },
+    .{ .file = "typed_delete_wrong_key.zig", .expected = at("typed_delete_wrong_key.zig") ++ "error: expected type 'i64', found '*const [6:0]u8'" },
+    .{ .file = "typed_lock_outside_transaction.zig", .expected = "typed repository: getForUpdate requires a transaction" },
+    .{ .file = "typed_query_unknown_entity.zig", .expected = "system: unknown entity 'missing'" },
+    .{ .file = "typed_param_unknown_domain.zig", .expected = "PostgreSQL parameter: unknown domain type 'missing'" },
+    .{ .file = "typed_query_unsupported_parameter.zig", .expected = "PostgreSQL parameter: unsupported value type" },
+};
+
+// Los errores por API ausente no satisfacen estos rechazos del contrato.
+const transaction_compile_error_cases = [_]CompileErrorCase{
+    .{ .file = "transaction_zero_attempts.zig", .expected = "transaction options: max_attempts must be at least 1" },
+    .{ .file = "transaction_retry_read_committed.zig", .expected = "transaction options: retries require explicit serializable isolation" },
+    .{ .file = "transaction_retry_default_isolation.zig", .expected = "transaction options: retries require explicit serializable isolation" },
+    .{ .file = "transaction_unknown_option.zig", .expected = at("transaction_unknown_option.zig") },
+    .{ .file = "transaction_unknown_isolation.zig", .expected = at("transaction_unknown_isolation.zig") },
+};
 
 // Rechazos de la API de entidades concretas. Un error por API ausente no
 // satisface estos diagnósticos; el caso nativo exige la ubicación del literal.
@@ -516,6 +579,14 @@ const entity_compile_error_cases = [_]CompileErrorCase{
     .{ .file = "concrete_entity_invalid_rule.zig", .expected = "rule 'display': field 'missing' is not a field of the entity" },
     .{ .file = "framework_registration_invalid_fk.zig", .expected = "entity 'items', fk 'parent': unknown target entity 'missing'" },
     .{ .file = "concrete_entity_ddl_cycle.zig", .expected = "PostgreSQL DDL: foreign key cycle involving entity 'lefts' cannot be generated with inline constraints" },
+};
+
+const extension_compile_error_cases = [_]CompileErrorCase{
+    .{ .file = "rest_policy_unknown_option.zig", .expected = "REST API options: unknown property 'method'" },
+    .{ .file = "rest_policy_unknown_entity.zig", .expected = "REST method policy 'missing': unknown entity" },
+    .{ .file = "rest_policy_duplicate_method.zig", .expected = "REST method policy 'things': duplicate method GET" },
+    .{ .file = "rest_extension_prefix_collision.zig", .expected = "REST extension prefix '/api/things': overlaps a CRUD route" },
+    .{ .file = "rest_extension_context_mismatch.zig", .expected = "REST composition: incompatible validation contexts" },
 };
 
 const compile_error_cases = [_]CompileErrorCase{

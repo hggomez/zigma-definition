@@ -5,6 +5,20 @@
 
 const std = @import("std");
 const rest = @import("zigma_rest");
+const typed_repository = @import("typed.zig");
+const codecs = @import("codecs.zig");
+const transactions = @import("zigma_postgres_transaction");
+pub const IsolationLevel = transactions.IsolationLevel;
+pub const TransactionOptions = transactions.TransactionOptions;
+pub const withTransaction = transactions.withTransaction;
+pub const withTransactionOptions = transactions.withTransactionOptions;
+pub const Codec = codecs.Codec;
+pub const CodecError = codecs.CodecError;
+pub const defineCodecs = codecs.defineCodecs;
+pub const common_codecs = codecs.common_codecs;
+pub const text_codec = codecs.text_codec;
+pub const integer_codec = codecs.integer_codec;
+pub const boolean_codec = codecs.boolean_codec;
 
 fn baseType(comptime T: type) type {
     // Los bindings del repositorio suelen contener `*Connection`. Los métodos se
@@ -120,6 +134,7 @@ fn mapDatabaseError(connection: anytype, err: anyerror) rest.RepositoryError {
         error.PostgresError => blk: {
             // Los dos primeros bytes de SQLSTATE identifican una clase estándar de error.
             if (connection.lastSqlState()) |state| {
+                if (std.mem.eql(u8, state, "40001")) break :blk error.SerializationFailure;
                 if (state.len >= 2) {
                     // La clase 23 cubre violaciones de PK, UK, FK, NOT NULL y otras
                     // restricciones
@@ -161,6 +176,31 @@ pub fn Repository(comptime Model: type) type {
                 // aplicación.
                 connection: ConnectionType,
 
+                /// Sesión con memoria propia y conexión prestada. Liberar con deinit;
+                /// sus filas siguen vigentes al terminar cada consulta o transacción.
+                pub fn typed(self: *Self, allocator: std.mem.Allocator, comptime domain_codecs: anytype) typed_repository.Session(Model, Self, domain_codecs) {
+                    return .{ .repository = self.*, .arena = std.heap.ArenaAllocator.init(allocator) };
+                }
+
+                /// SQL del consumidor: conserva el resultado nativo y traduce
+                /// los errores igual que el CRUD generado.
+                pub fn query(self: *Self, allocator: std.mem.Allocator, sql: []const u8, parameters: []const ?[]const u8) rest.RepositoryError!Result {
+                    return self.connection.queryParams(allocator, sql, parameters) catch |err|
+                        return mapDatabaseError(self.connection, err);
+                }
+
+                pub fn execute(self: *Self, allocator: std.mem.Allocator, sql: []const u8, parameters: []const ?[]const u8) rest.RepositoryError!void {
+                    return self.connection.execParams(allocator, sql, parameters) catch |err|
+                        return mapDatabaseError(self.connection, err);
+                }
+
+                /// Primitiva SQL de bajo nivel; la sesión tipada solo la ofrece
+                /// desde el callback de una transacción.
+                pub fn selectForUpdate(self: *Self, allocator: std.mem.Allocator, comptime entity_name: []const u8, filters: []const rest.FieldValue) rest.RepositoryError!Result {
+                    _ = Model.Row(entity_name);
+                    return self.selectEntity(allocator, entity_name, filters, true);
+                }
+
                 pub fn select(
                     self: *Self,
                     allocator: std.mem.Allocator,
@@ -169,7 +209,7 @@ pub fn Repository(comptime Model: type) type {
                 ) rest.RepositoryError!Result {
                     inline for (@typeInfo(@TypeOf(model_info)).@"struct".field_names) |name| {
                         if (std.mem.eql(u8, entity_name, name))
-                            return self.selectEntity(allocator, name, filters);
+                            return self.selectEntity(allocator, name, filters, false);
                     }
                     // REST suele convertir este caso en 404 antes de entrar al repositorio;
                     // una llamada directa inválida recibe un error interno sin detalles
@@ -182,6 +222,7 @@ pub fn Repository(comptime Model: type) type {
                     allocator: std.mem.Allocator,
                     comptime entity_name: []const u8,
                     filters: []const rest.FieldValue,
+                    comptime for_update: bool,
                 ) rest.RepositoryError!Result {
                     // Desde acá se conoce la entidad exacta en compilación, lo que permite
                     // los recorridos de campos por reflexión
@@ -197,10 +238,10 @@ pub fn Repository(comptime Model: type) type {
                     sql.appendSlice(allocator, "SELECT * FROM ") catch return error.OutOfMemory;
                     appendIdentifier(allocator, &sql, entity_name) catch return error.OutOfMemory;
                     appendWhere(allocator, &sql, &parameters, entity, filters) catch return error.OutOfMemory;
+                    if (for_update) sql.appendSlice(allocator, " FOR UPDATE") catch return error.OutOfMemory;
                     // Los valores permanecen en `parameters`; queryParams los envía
                     // por separado del string SQL terminado.
-                    return self.connection.queryParams(allocator, sql.items, parameters.items) catch |err|
-                        return mapDatabaseError(self.connection, err);
+                    return self.query(allocator, sql.items, parameters.items);
                 }
 
                 pub fn insert(
@@ -262,8 +303,7 @@ pub fn Repository(comptime Model: type) type {
                     // de filas que SELECT y expongan a los clientes los valores normalizados
                     // por la base de datos.
                     sql.appendSlice(allocator, ") RETURNING *") catch return error.OutOfMemory;
-                    return self.connection.queryParams(allocator, sql.items, parameters.items) catch |err|
-                        return mapDatabaseError(self.connection, err);
+                    return self.query(allocator, sql.items, parameters.items);
                 }
 
                 pub fn update(
@@ -316,8 +356,7 @@ pub fn Repository(comptime Model: type) type {
                     // existentes y produce `$3`, `$4`, etc., según corresponda.
                     appendWhere(allocator, &sql, &parameters, entity, filters) catch return error.OutOfMemory;
                     sql.appendSlice(allocator, " RETURNING *") catch return error.OutOfMemory;
-                    return self.connection.queryParams(allocator, sql.items, parameters.items) catch |err|
-                        return mapDatabaseError(self.connection, err);
+                    return self.query(allocator, sql.items, parameters.items);
                 }
 
                 pub fn delete(
@@ -353,8 +392,7 @@ pub fn Repository(comptime Model: type) type {
                     // determinista;
                     // cero coincidencias sigue siendo un resultado vacío exitoso.
                     sql.appendSlice(allocator, " RETURNING *") catch return error.OutOfMemory;
-                    return self.connection.queryParams(allocator, sql.items, parameters.items) catch |err|
-                        return mapDatabaseError(self.connection, err);
+                    return self.query(allocator, sql.items, parameters.items);
                 }
             };
         }

@@ -65,8 +65,9 @@ Cada sistema define su propia colección de tipos, asociando un nombre de tipo (
 puede agregar los suyos (en el ejemplo, `fecha` y `email`) combinándolos con `zigma.merge`.
 `defineTypes(.{...})` valida la colección en el punto de declaración. `TypeDef.Type` describe
 un valor no-null: se rechazan dominios opcionales como `?i64`; la propiedad `nullable` del
-campo es la única responsable de generar `?T`. `Entity`, `Framework` y `RecordInstanceType` también
-comprueban esto si se les pasa una colección sin usar `defineTypes`.
+campo es la única responsable de generar `?T`. `entityDefinition`, `Entity`, `Framework`
+y `RecordInstanceType` también comprueban esto si se les pasa una colección sin usar
+`defineTypes`.
 
 ### Campos: `FieldDef` / `FieldInfo`
 
@@ -91,17 +92,41 @@ para utilizar el record como un tipo con nombre en la lógica de negocio. Cada c
 es `T` o `?T` según su nulabilidad declarada, cuyo default es `true`. El record no conoce
 las restricciones de PK de las entidades que lo reutilizan.
 
+Conviene declarar un `record` separado cuando se reutilizan sus campos o cuando describe
+datos independientes de una entidad. AIDA comparte campos de `docente` y `materia` con
+`asignacion`; `cargo` y `asignacion` son records independientes. Cuando los campos solo
+pertenecen a una entidad, se escriben directamente en `.fields` de su definición.
+
 ### Entidades: definición, tipo concreto y registro
 
-Una definición de entidad agrega claves y relaciones a un record. Es un valor descriptivo
-con `fields` y `pk`, y colecciones opcionales `fks`, `uks` y `rules`.
+Una definición de entidad reúne campos, claves y relaciones. Es un valor descriptivo
+con `fields` y `pk`, y colecciones opcionales `fks`, `uks` y `rules`. Se declara con
+`entityDefinition(type_defs, definition)`, que valida en comptime los dominios, los campos,
+la PK, las UK, los campos origen de las FK y las dependencias de reglas. Devuelve el valor
+con su tipo literal exacto, sin completar defaults ni aplicar la nulabilidad de la PK.
+
+La forma compacta incluye los campos inline. Por ejemplo, en AIDA:
 
 ```zig
-pub const docente_def = .{
+pub const periodo_def = zigma.entityDefinition(type_defs, .{
+    .fields = .{
+        .periodo = .{ .type = "text", .description = "bimestre, cuatrimestre, etc..." },
+    },
+    .pk = .{"periodo"},
+});
+pub const Periodo = zigma.Entity(type_defs, periodo_def);
+```
+
+Las composiciones con `merge` y `extractPk` también pueden escribirse directamente
+en `.fields`. AIDA usa esta forma en nueve entidades; Supermercado, en sus ocho.
+Si el record se comparte, como `docente` con `asignacion`, se pasa por nombre:
+
+```zig
+pub const docente_def = zigma.entityDefinition(type_defs, .{
     .fields = docente,
     .pk = .{"docente"},
     .fks = .{ .jefe = .{ .entity = "docentes", .fields = .{ .jefe = "docente" } } },
-};
+});
 pub const Docente = zigma.Entity(type_defs, docente_def);
 
 pub const entity_defs = zigma.defineEntities(.{
@@ -110,17 +135,19 @@ pub const entity_defs = zigma.defineEntities(.{
 });
 ```
 
-Las cuatro piezas tienen responsabilidades distintas:
+El record separado es opcional; estas piezas tienen responsabilidades distintas:
 
 | Pieza | Ejemplo | Contenido |
 | --- | --- | --- |
-| Record | `docente` | Campos, dominios y nulabilidad declarada; reutilizable entre entidades. |
-| Definición de entidad | `docente_def` | Record y restricciones: PK, UK, FK y dependencias de reglas. |
+| Record separado (opcional) | `docente` | Campos, dominios y nulabilidad declarada; reutilizable o independiente de una entidad. |
+| Definición de entidad | `docente_def` | Campos inline o compartidos y restricciones: PK, UK, FK y dependencias de reglas. |
 | Tipo concreto | `Docente` | Struct generado con los valores de una fila y la nulabilidad efectiva. |
 | Registro | `entity_defs.docentes` | Asociación del nombre plural de tabla/ruta con `.Type` y `.definition`. |
 
-`Entity(type_defs, definition)` valida dominios y restricciones locales y devuelve un tipo
-Zig usable directamente en parámetros, variables y arrays, por ejemplo `[]const Docente`.
+`Entity(type_defs, definition)` reutiliza la validación de `entityDefinition` y devuelve
+un tipo Zig usable directamente en parámetros, variables y arrays, por ejemplo `[]const Docente`.
+También acepta definiciones literales sin llamar antes a `entityDefinition`; el helper
+permite detectar errores al declarar la definición, antes de generar su tipo de fila.
 No necesita construir antes `Framework`. Sus campos PK son obligatorios; los demás siguen
 la nulabilidad del record. No agrega defaults, campos internos, métodos ni declaraciones
 de metadatos: `std.json` puede serializar la fila directamente.
@@ -143,14 +170,15 @@ o un mapa origen→destino cuando no (`.fields = .{ .jefe = "docente" }`). La ke
 `fks` es el nombre de la fk, lo que permite dos fks distintas a la misma entidad (`presidente`
 y `vocal` → `docentes`).
 
-Los chequeos de fks tienen dos niveles: `Entity` chequea lo local (que los campos origen
-existan en `fields`); `zigma.defineEntities(.{...})` chequea lo global del sistema (que la
-entidad destino exista, y que sus campos destino sean su pk completa o una de sus uks).
+Los chequeos de fks tienen dos niveles: `entityDefinition` chequea lo local (que los
+campos origen existan en `fields`), y `Entity` reutiliza esa validación;
+`zigma.defineEntities(.{...})` chequea lo global del sistema (que la entidad destino
+exista, y que sus campos destino sean su pk completa o una de sus uks).
 
 ### Reutilización de claves: `extractPk` / `mergePk`
 
 * `zigma.extractPk(definition)` devuelve los campos de la pk de una definición como un record con el
-  tipo exacto, para heredarlos con `zigma.merge` en otra entidad (por ejemplo, `curso` hereda
+  tipo exacto, para heredarlos con `zigma.merge` en otra entidad (por ejemplo, `curso_def.fields` hereda
   las pk de `periodos`, `materias` y `docentes`). Para el resto de los campos no hace falta
   una función especial: `merge` ya deduplica nombres por sí solo. Por ejemplo,
   `extractPk(docente_def)` conserva los metadatos originales, incluida la nulabilidad
@@ -174,6 +202,7 @@ La composición se hace una sola vez; AIDA la publica como `aida.Model`:
 ```zig
 pub const Model = zigma.Framework(type_defs, entity_defs);
 const Row = Model.Row("docentes"); // Es exactamente el tipo Docente registrado.
+const DocenteKey = Model.Key("docentes");
 const DocentePatch = Model.Patch("docentes");
 const DocenteFilters = Model.Filters("docentes");
 ```
@@ -183,12 +212,21 @@ const DocenteFilters = Model.Filters("docentes");
 | `RecordInstanceType(type_defs, record)` | Instancia del record; respeta su `nullable`, sin imponer PK. |
 | `Entity(type_defs, definition)` | Tipo concreto de fila completa, con PK obligatorias, sin necesitar Model. |
 | `Model.Row(entity)` | Devuelve exactamente el tipo concreto registrado para esa entidad. |
+| `Model.Key(entity)` | Solo los campos de la PK completa, en su orden normalizado, con tipos no-null y sin defaults. |
 | `Model.Patch(entity)` | Campos no-PK; cada uno tiene `unset` por default o `set: FieldType`. |
 | `Model.Filters(entity)` | Cada campo es `?T`, usando el dominio no-null; default `null` significa ausencia de filtro. |
 
 Las filas completas no tienen defaults Zig: una fila completa debe incluir también los
 campos nullable, aunque su valor sea `null`. En HTTP, el parser de POST sigue completando
 con null los campos nullable omitidos.
+
+`Key` identifica una fila: exige todas las partes de una PK compuesta y conserva
+sus tipos de dominio. No permite omitir campos ni asignarles `null`, aunque el campo
+original fuera nullable antes de normalizar la entidad. No contiene campos ajenos a
+la PK. Por ejemplo, `const key: DocenteKey = .{ .docente = "d1" };` identifica un
+docente. Para una entidad con PK `.{ "warehouse_id", "product_id" }`, ambos campos
+deben aparecer en el valor de `Model.Key`. Una entidad desconocida falla en comptime,
+igual que en `Row`, `Patch` y `Filters`.
 
 ```zig
 var patch: DocentePatch = .{};        // Ningún cambio.
@@ -205,8 +243,11 @@ filters.docente = "d1";              // Igualdad por identificador.
 Los metadatos quedan disponibles como `Model.info.docentes.fields.telefono.nullable`.
 REST, CRUD, DDL, snapshots y el catálogo del frontend reciben ese mismo `Model`; los mappings SQL y los codecs
 se componen por separado. Las firmas anteriores que recibían `entity_defs` se reemplazaron,
-sin wrappers de compatibilidad. La frontera REST/repositorio todavía intercambia valores
-textuales: los codecs y el repositorio tipados corresponden a una etapa posterior.
+sin wrappers de compatibilidad. La frontera REST/repositorio sigue intercambiando
+valores textuales. Los casos de uso pueden optar por una
+[sesión PostgreSQL tipada](#repositorio-postgresql-tipado), con codecs de persistencia
+y filas `Model.Row`, sobre el mismo repositorio y la misma conexión. El CRUD REST
+existente, incluido AIDA, no necesita adoptar esa sesión ni declarar sus codecs.
 
 El frontend WASM usa `Model.Row(entity)` para construir filas completas y
 `zigma_json.stringifyEntityCatalog(Model, buf)` para describirlas a JavaScript.
@@ -227,13 +268,13 @@ sin defaults implícitos. Véase [la referencia del frontend](docs/frontend.md).
 Una entidad puede declarar un mapa de reglas, sin funciones ni tipos repetidos:
 
 ```zig
-const docente_def = .{
+const docente_def = zigma.entityDefinition(type_defs, .{
     .fields = docente,
     .pk = .{"docente"},
     .rules = .{
         .docente_experience = .{ .fields = .{ "cargo", "experiencia" } },
     },
-};
+});
 const Docente = zigma.Entity(type_defs, docente_def);
 const Model = zigma.Framework(type_defs, .{
     .docentes = .{ .Type = Docente, .definition = docente_def },
@@ -365,14 +406,23 @@ de ese motor. Los nombres públicos de módulos (`zigma`, `zigma_rest`,
   implementaciones sin cambiar los imports de sus consumidores.
 * `src/core/records.zig`: dominios, campos, records, composición con `merge` y generación
   de tipos de campo. Centraliza los defaults y la interpretación de `nullable`.
-* `src/core/entities.zig`: claves, relaciones y dependencias de reglas; normaliza las
-  entidades y aplica la restricción no-null de las PK sobre sus campos completados.
-* `src/core/model.zig`: `Framework`, `Model.info` y tipos `Row`, `Patch` y `Filters`. Reutiliza la validación y normalización de records y entidades.
+* `src/core/entities.zig`: `entityDefinition` valida las definiciones y `Entity` genera
+  tipos concretos. Normaliza claves, relaciones y dependencias de reglas, y aplica la
+  restricción no-null de las PK sobre sus campos completados.
+* `src/core/model.zig`: `Framework`, `Model.info` y tipos `Row`, `Key`, `Patch` y `Filters`. Reutiliza la validación y normalización de records y entidades.
 * `src/core/names.zig`: helpers internos para reconocer y comparar nombres. Ningún
   archivo del núcleo importa generadores ni conoce AIDA. [Recorrido del núcleo](docs/zigma.md).
 * `src/postgres/ddl.zig`: generación comptime del DDL PostgreSQL inicial.
 * `src/postgres/executor_ddl.zig`: política transaccional independiente del driver.
+* `src/postgres/transaction.zig`: módulo `zigma_postgres_transaction`; aislamiento
+  por operación y reintentos acotados de transacciones serializables.
 * `src/postgres/libpq.zig`: adaptador bloqueante y mínimo sobre `libpq`.
+* `src/postgres/crud.zig`: módulo `zigma_postgres_crud`; repositorio textual, SQL CRUD
+  parametrizado y entrada `repository.typed(allocator, codecs)`.
+* `src/postgres/typed.zig`: sesión, vista transaccional prestada y decodificación de
+  filas concretas; implementación interna, sin módulo público adicional.
+* `src/postgres/codecs.zig`: codecs de persistencia, reexportados por
+  `zigma_postgres_crud`; independientes de los codecs JSON/query de REST.
 * `src/postgres/migrations/schema.zig`: entrada pública de `zigma_postgres_migrations`;
   reexporta los tipos y funciones sin cambiar los imports de sus consumidores.
 * `src/postgres/migrations/snapshot.zig`: tipos del snapshot, serialización canónica,
@@ -624,6 +674,242 @@ zig build test-migrations \
 Reaplicar `CREATE TABLE IF NOT EXISTS` no es una migración. Producción solo recibe historia
 aceptada; nunca calcula diferencias contra una base viva durante startup.
 
+## Repositorio PostgreSQL tipado
+
+El módulo `zigma_postgres_crud` publica `Repository(Model)`. Su binding
+`Repository(Model).init(&connection)` conserva el CRUD textual usado por REST y
+ofrece `typed(allocator, persistence_codecs)` para casos de uso que trabajan con
+valores Zig. Ambas interfaces comparten SQL CRUD, conexión y traducción de errores.
+La sesión no conecta a la base ni inicia una transacción al construirse.
+
+El driver se comprueba estructuralmente al compilar: las consultas requieren
+`queryParams(allocator, sql, parameters)` y `lastSqlState()`, y devuelven un resultado
+propio con `columns`, `rows` y `deinit()`. `execute` usa `execParams`; las transacciones
+requieren `begin`, `commit` y `rollback`. El adaptador `zigma_postgres_libpq` cumple
+ese contrato; un consumidor también puede usar otro driver o un doble de prueba.
+
+### Codecs de persistencia
+
+`postgres.Codec(T)` convierte entre el tipo no opcional de un dominio y el protocolo
+textual de PostgreSQL. Sus dos campos son punteros a funciones con estas firmas:
+
+```zig
+encode: *const fn (std.mem.Allocator, T) postgres.CodecError![]const u8,
+decode: *const fn (std.mem.Allocator, []const u8) postgres.CodecError!T,
+```
+
+`CodecError` contiene `InvalidValue` y `OutOfMemory`. La sesión gestiona `null` sin
+invocar el codec: no hace falta escribir un codec para `?T`. El módulo reexporta
+`text_codec` (`[]const u8`), `integer_codec` (`i64`) y `boolean_codec` (`bool`), reunidos
+como `common_codecs.text`, `.integer` y `.boolean`. El entero se representa en decimal;
+el booleano escribe `true`/`false` y lee también `t`/`f`.
+Cada `Codec(T)` publica además `Type = T`.
+
+`postgres.defineCodecs(type_defs, codecs)` comprueba en comptime que el registro
+cubre todos los dominios declarados, que no agrega nombres desconocidos y que cada
+entrada es exactamente `Codec(type_defs.<nombre>.Type)`. Un alias de dominio requiere
+su propia entrada aunque reutilice el codec de su tipo base. Por ejemplo, este
+registro sirve para un vocabulario formado por los dominios comunes más `importe`:
+
+```zig
+const postgres = @import("zigma_postgres_crud");
+const type_defs = zigma.defineTypes(zigma.merge(.{
+    zigma.common_type_defs,
+    .{ .importe = zigma.common_type_defs.integer },
+}));
+const persistence_codecs = postgres.defineCodecs(type_defs, zigma.merge(.{
+    postgres.common_codecs,
+    .{ .importe = postgres.integer_codec },
+}));
+```
+
+Un dominio con representación propia usa
+`postgres.Codec(MyType){ .encode = encodeValue, .decode = decodeValue }`.
+`encode` puede prestar su entrada durante la consulta; si reserva memoria, debe usar
+el allocator recibido. `decode` recibe texto que ya pertenece a la sesión: puede
+prestarlo o reservar el valor convertido con su allocator. El codec no debe devolver
+referencias a buffers locales ni depender de memoria del resultado del driver.
+
+Los codecs de persistencia no reemplazan `rest.Codec`: estos últimos convierten
+JSON y query strings. Tampoco reemplazan los mappings SQL que usa DDL. Por ejemplo,
+el consumidor decide que `instante` es un string UTC canónico, lo proyecta como
+`TIMESTAMPTZ` y configura por separado sus codecs de entrada HTTP y persistencia.
+
+### Crear y usar una sesión
+
+En el siguiente fragmento, `Model` es el modelo del consumidor y
+`persistence_codecs` su registro. La entidad `stock` tiene PK compuesta
+`warehouse_id: i64` + `product_id: i64`, `quantity: i64` obligatorio y `note: ?[]const u8`.
+`allocator` y una conexión ya abierta pertenecen al llamador:
+
+```zig
+var repository = postgres.Repository(Model).init(&connection);
+var db = repository.typed(allocator, persistence_codecs);
+defer db.deinit();
+
+const key: Model.Key("stock") = .{ .warehouse_id = 7, .product_id = 12 };
+const row = try db.get("stock", key); // ?Model.Row("stock")
+const rows = try db.select("stock", .{ .warehouse_id = 7 });
+// []Model.Row("stock"); .{} seleccionaría todas las filas.
+```
+
+Los nombres de entidad y dominio son comptime. En la tabla, `Row`, `Key`, `Patch`
+y `Filters` significan los tipos derivados de `Model` para la entidad indicada;
+los resultados mostrados son el valor exitoso de una unión de errores.
+
+| Operación | Entrada | Resultado y cardinalidad |
+| --- | --- | --- |
+| `get(entity, key)` | `Key` completa | `?Row`: cero filas devuelve `null`; más de una es error. |
+| `select(entity, filters)` | `Filters` | `[]Row`, posiblemente vacío. |
+| `insert(entity, row)` | `Row` completa, incluidos opcionales explícitos | `Row` de `RETURNING`; exige exactamente una fila. |
+| `update(entity, key, patch)` | `Key` + `Patch` sin PK | `?Row` de `RETURNING`; `null` si no existe. |
+| `delete(entity, key)` | `Key` completa | `?Row` eliminada de `RETURNING`; `null` si no existe. |
+| `query(entity, sql, args)` | SQL confiable y tupla de parámetros | `[]Row`; conserva el orden del resultado. |
+| `queryOne(entity, sql, args)` | SQL confiable y tupla de parámetros | `?Row`; admite cero o una fila, incluidas escrituras con `RETURNING`. |
+| `scalar(domain, sql, args)` | Dominio y tupla de parámetros | Tipo no opcional del dominio; exige una fila y una celda no nula. |
+| `execute(sql, args)` | SQL y tupla de parámetros | `void`; admite comandos sin `RETURNING` y descarta resultados tabulares. |
+| `param(domain, value)` | Valor del dominio o `null` | Wrapper para una tupla SQL; selecciona un codec sin ejecutar ni reservar. |
+
+`select` combina los filtros presentes por igualdad. `null` significa filtro
+ausente; no expresa `IS NULL`. No ofrece ordenación, límite ni comparaciones por
+rango: para esos casos se usa SQL propio. `update` omite campos `.unset` y escribe
+los `.set`; `.set = null` solo corresponde a campos nullable. Un patch sin cambios
+devuelve `EmptyPatch` antes de consultar la base.
+
+`insert` recibe también los valores de la PK; no omite columnas para aplicar defaults
+SQL. Una inserción que genere su ID en SQL puede usar `queryOne` con `RETURNING`.
+
+`get`, `select`, `insert`, `update` y `delete` eligen codecs desde los metadatos de
+cada campo. No ejecutan validadores REST ni políticas HTTP: el caso de uso debe
+aplicar sus reglas de negocio, además de las restricciones de PostgreSQL.
+
+### SQL propio y parámetros
+
+Los valores SQL viajan en una tupla, en orden `$1`, `$2`, etc.; `.{}` representa
+cero parámetros. Se aceptan enteros representables en `i64`, booleanos, slices de
+bytes, strings literales, opcionales de esos valores y `null`. Los enteros fuera de
+rango producen `InvalidValue`; tipos no soportados, como `f64`, fallan al compilar.
+
+```zig
+const rows = try db.query("stock",
+    "SELECT * FROM stock WHERE warehouse_id=$1 AND quantity >= $2 ORDER BY product_id",
+    .{ @as(i64, 7), @as(i64, 3) },
+);
+const count = try db.scalar("integer", "SELECT count(*) FROM stock", .{});
+try db.execute("UPDATE stock SET note=$1 WHERE warehouse_id=$2", .{ null, @as(i64, 7) });
+```
+
+La tupla no infiere dominios desde el SQL. Un string usa el codec de texto básico;
+para aplicar otro codec se pasa `db.param("instante", fecha)` o
+`db.param("importe", amount)`. La codificación y validación ocurren al ejecutar la
+consulta, no al construir el wrapper. Un valor `null` evita llamar a `encode`.
+
+El texto SQL no se analiza ni se valida en comptime; debe proceder del programa.
+Los parámetros representan valores, no identificadores ni fragmentos SQL.
+`query` y `queryOne` exigen todas las columnas de la entidad, con sus nombres y sin
+columnas adicionales o duplicadas. El orden de columnas puede variar: la sesión
+decodifica por nombre. Para joins o expresiones hay que proyectar y dar alias a las
+columnas de la fila esperada; para una única celda se usa `scalar`.
+
+### Transacciones y bloqueo de filas
+
+`db.transaction(context, operation)` invoca `operation(tx, context)` dentro de una
+transacción propia, con un intento y el aislamiento predeterminado de la conexión.
+El callback devuelve una unión de errores; su resultado exitoso conserva el tipo.
+La vista `tx` ofrece las operaciones anteriores y agrega
+`getForUpdate(entity, key)`, que devuelve `?Row` mediante `SELECT ... FOR UPDATE`.
+Llamar a `db.getForUpdate` fuera de esa vista falla al compilar.
+
+```zig
+fn incrementStock(tx: anytype, key: Model.Key("stock")) !Model.Row("stock") {
+    const current = (try tx.getForUpdate("stock", key)) orelse return error.StockNotFound;
+    const sum = @addWithOverflow(current.quantity, @as(i64, 1));
+    if (sum[1] != 0) return error.QuantityOverflow;
+    return (try tx.update("stock", key, .{
+        .quantity = .{ .set = sum[0] },
+    })) orelse error.StockNotFound;
+}
+// Dentro del caso de uso:
+// const updated = try db.transaction(key, incrementStock);
+```
+
+`tx` es una vista prestada: no tiene `deinit` ni `transaction`, y no debe guardarse
+fuera del callback. Sus resultados pertenecen a `db` y sobreviven al commit.
+Al fallar el callback o el commit se intenta rollback conservando el error original.
+Si begin falla no se ejecuta el callback ni se revierte una transacción ajena.
+No se admiten transacciones anidadas sobre la conexión de libpq.
+
+`db.transactionOptions(context, options, operation)` agrega las mismas opciones
+del helper sobre conexiones, sin exponer el driver al caso de uso:
+
+```zig
+const updated = try db.transactionOptions(key, .{
+    .isolation = .serializable,
+    .max_attempts = 3,
+}, incrementStock);
+```
+
+Repite el callback completo ante `SerializationFailure`, incluido un `40001` del
+commit. Tres intentos incluyen el primero; cero intentos o reintentos sin aislamiento
+serializable explícito se rechazan al compilar. Los errores de negocio no se reintentan.
+Solo se devuelve el resultado confirmado. El contexto y los efectos externos no se
+restauran: el callback debe admitir repetición. La arena conserva los resultados
+descartados hasta `db.deinit()`, sin invalidar filas obtenidas antes de la transacción.
+
+Las operaciones de la sesión no abren transacciones automáticamente. Cuando una
+escritura debe revertirse si falla la decodificación de `RETURNING`, hay que
+ejecutarla dentro de `transaction`; el error de decodificación por sí solo no
+revierte una escritura ya confirmada fuera de ese bloque.
+
+### Errores
+
+| Error de una operación tipada | Significado |
+| --- | --- |
+| `InvalidValue` | Falló la codificación de un valor de entrada o un entero SQL no cabe en `i64`; no se ejecuta esa consulta. |
+| `EmptyPatch` | No hay campos `.set` en una actualización. |
+| `InvalidStoredRow` | Columnas/celdas incompatibles, `NULL` obligatorio o un decoder devolvió `InvalidValue`. |
+| `UnexpectedRowCount` | Más de una fila donde se admite cero o una; o cantidad distinta de una en `insert`/`scalar`. |
+| `Conflict` | El driver informó `PostgresError` con SQLSTATE de clase `23` (restricciones). |
+| `SerializationFailure` | SQLSTATE exactamente `40001`; también se normaliza cuando falla el commit de la sesión tipada. |
+| `Unavailable` | `NotConnected`, `ConnectionFailed` o `PostgresError` con SQLSTATE de clase `08`. |
+| `DatabaseError` | Otros fallos de consulta/ejecución del driver. |
+| `OutOfMemory` | Fallo de reserva; se conserva también cuando proviene de un codec. |
+
+Esta normalización corresponde a las consultas y comandos del repositorio. El
+ciclo `begin`/`commit`/`rollback` de `transaction` usa el helper transaccional y puede
+propagar errores propios del driver; también conserva los errores de negocio del
+callback. La excepción `40001` conserva la categoría `SerializationFailure` aun
+cuando el rollback borra los diagnósticos del driver. El adaptador HTTP del consumidor
+decide cómo representarla al agotarse los intentos; Supermercado devuelve
+`503 / transaction_conflict`.
+
+Una entidad o dominio desconocido, claves incompletas o de tipos incorrectos,
+campos faltantes en una fila completa, codecs incompatibles y parámetros SQL no
+soportados producen errores de compilación. No son errores runtime recuperables.
+
+### Propiedad y duración de la memoria
+
+La sesión contiene una copia del binding del repositorio y una arena propia. Toma
+prestada la conexión: el llamador debe mantenerla válida y cerrarla por separado.
+`db.deinit()` libera la arena y no cierra la conexión; debe llamarse una sola vez.
+Después de empezar a usarla, la sesión se pasa por puntero y no se copia por valor.
+
+Cada consulta libera su resultado nativo, incluso ante errores, después de copiar y
+decodificar los datos. Los slices de filas y los strings devueltos permanecen válidos
+hasta `db.deinit()`, también después de otras consultas o del commit. Para conservar
+datos después de ese punto hay que copiarlos a memoria del llamador. Los escalares
+por valor, como un `i64`, pueden copiarse sin mantener la sesión.
+
+`db.allocator()` y `tx.allocator()` permiten construir resultados del caso de uso
+con esa misma duración. No se liberan filas individualmente. Las reservas parciales
+de una consulta fallida permanecen en la arena hasta `deinit`; un rollback de base
+de datos tampoco reinicia la arena. Conviene delimitar una sesión por solicitud o
+caso de uso y serializar su respuesta antes de liberarla.
+
+Las pruebas se ejecutan con `zig build test-postgres-typed`, sin libpq ni servicios.
+El [mapa de comandos](docs/build.md#pruebas-de-persistencia-y-sesiones-tipadas)
+distingue las suites del framework, las de sus consumidores y las integraciones reales.
+
 ## Ejecución transaccional
 
 `zigma_postgres_executor_ddl` recibe el string inmutable y cualquier conexión que implemente
@@ -682,6 +968,67 @@ zig build test-postgres \
 `pg_config` debe corresponder a la instalación de libpq que se quiere utilizar. Las
 opciones también se aplican a los demás pasos que compilan consumidores de libpq.
 
+### Transacciones de casos de uso
+
+`zigma_postgres_crud.withTransaction(connection, context, operation)` llama a
+`operation(connection, context)` dentro de una transacción propia. Conserva el tipo
+del resultado del callback y confirma una sola vez. Los errores del callback o del
+commit intentan rollback sin reemplazar el error original. Si begin falla, el helper
+no ejecuta ni revierte el trabajo de otra transacción. La conexión es estructural;
+las pruebas utilizan un doble sin libpq.
+
+`withTransactionOptions` permite elegir el aislamiento de esa transacción y habilitar
+reintentos. Ambos helpers y los tipos `IsolationLevel` y `TransactionOptions` también
+se publican en `zigma_postgres_transaction`, sin depender de REST, modelos ni libpq;
+`zigma_postgres_crud` los reexporta.
+
+```zig
+const transactions = @import("zigma_postgres_transaction");
+
+const result = try transactions.withTransactionOptions(
+    &connection,
+    context,
+    .{ .isolation = .serializable, .max_attempts = 3 },
+    operation,
+);
+```
+
+Las opciones son comptime. `isolation` es opcional: `null` (default) conserva el
+aislamiento de la sesión mediante `begin()`. Los valores explícitos son
+`.read_uncommitted`, `.read_committed`, `.repeatable_read` y `.serializable`;
+requieren `beginWithIsolation(level)` en la conexión. PostgreSQL admite el nombre
+READ UNCOMMITTED, pero le da el comportamiento de READ COMMITTED. El adaptador libpq
+envía `BEGIN ISOLATION LEVEL ...`; no modifica los defaults de la sesión.
+
+`max_attempts` incluye el primer intento y vale `1` por defecto. Un valor cero o
+mayor que uno sin aislamiento explícito `.serializable` falla en compilación.
+Con reintentos habilitados la conexión también debe exponer `lastSqlState()`.
+Solo `error.PostgresError` con SQLSTATE exactamente `40001` repite la operación,
+incluidas sus lecturas y decisiones, si falla el cuerpo o el commit. El helper
+consulta el diagnóstico antes del rollback, revierte y comienza una transacción
+nueva. Los intentos son inmediatos y acotados; al agotarse devuelve el último error.
+Si begin falla no hace rollback ni reintenta. Si rollback falla conserva el error
+original y se detiene. No reintenta errores de conexión, negocio, unicidad o deadlock.
+
+El callback debe propagar los errores del driver sin convertirlos a respuestas HTTP
+y admitir repetición. Los valores, reservas y contexto siguen perteneciendo al
+llamador: el helper no restaura el contexto ni deshace efectos externos. Una arena
+que abarque toda la operación permite liberar también los resultados de intentos
+cuyo commit falló. La respuesta HTTP o cualquier efecto externo se realiza después
+del retorno exitoso del helper.
+
+El contrato anterior de `withTransaction` y de `session.transaction` conserva un
+solo intento y el aislamiento predeterminado. Cada servicio sigue eligiendo cómo
+proteger sus reglas: Supermercado solicita `.serializable` con tres intentos mediante
+`session.transactionOptions`, mantiene los bloqueos de fila para modificar/cerrar
+un carrito y coordina apertura/publicación con su calendario. La apertura lee también
+ambos historiales del catálogo, para que SSI detecte publicaciones concurrentes cuyo
+snapshot no ve el carrito recién abierto y obligue a recalcular el corte al reintentar.
+
+`zig build test-transaction` comprueba los dos helpers y las opciones inválidas sin
+servicios. `zig build test-postgres -Dlibpq-prefix=...` verifica los cuatro niveles,
+su alcance por transacción y conflictos reales entre conexiones en PostgreSQL descartable.
+
 ### Auxiliar de integración DDL
 
 `test/integration/postgres_bootstrap.zig` prepara las bases descartables de
@@ -705,7 +1052,7 @@ El repositorio conserva el intercambio de texto/null. `validation.zig` convierte
 filas a entidades concretas antes de invocar los validadores de negocio. Las familias
 de codecs tipados y el repositorio que intercambia filas tipadas siguen pendientes.
 
-`zigma_rest.Api(Model, codecs, validators)` es la única fábrica del controlador REST:
+`zigma_rest.Api(Model, codecs, validators)` construye el controlador con la política CRUD predeterminada:
 produce en compilación la tabla de rutas y el dispatch para todas las entidades.
 El tercer argumento es el registro de validadores por entidad; se pasa `.{}` cuando
 no hay reglas de negocio. Los codecs se mantienen separados tanto de `TypeDef` como de los
@@ -784,6 +1131,43 @@ Los identificadores SQL provienen exclusivamente de las definiciones y se escapa
 valores viajan mediante `$1`, `$2`, etc.; incluso un valor con forma de inyección nunca se
 concatena al SQL. Violaciones PostgreSQL de clase SQLSTATE `23` se devuelven como `409`, una
 conexión no disponible como `503`, y los diagnósticos internos no aparecen en HTTP.
+
+### Políticas CRUD y operaciones propias
+
+`ApiWithOptions(Model, codecs, validators, options)` conserva el contrato de `Api` y
+permite restringir métodos por entidad:
+
+```zig
+const Crud = rest.ApiWithOptions(Model, codecs, validators, .{ .methods = .{
+    .carritos = &[_]rest.Method{.GET},
+    .productos_precios = &[_]rest.Method{ .GET, .POST },
+} });
+```
+
+Las entidades omitidas mantienen GET/POST/PUT/DELETE. La política se evalúa antes de
+parsear filtros o cuerpos y responde 405 sin llamar al repositorio. `Route.methods`
+es un slice de los métodos habilitados. Opciones o entidades desconocidas, métodos duplicados
+y `.other` se rechazan durante la compilación. Esta política limita HTTP; el servicio
+puede seguir utilizando el repositorio internamente.
+
+`rest.ComposeApi(Crud, Actions)` reserva el prefijo de un controlador propio.
+`Actions` declara `prefix`, `ValidationContext`, `init(Config)` y
+`handle(allocator, repository, Request, context) !Response`. Se respetan los límites
+de segmento al despachar; el prefijo no puede solaparse con una colección CRUD.
+Las respuestas y errores del controlador propio no se vuelven a despachar a CRUD.
+Ambos reciben el límite de cuerpo y la misma conexión a través del repositorio.
+Si CRUD necesita contexto, debe coincidir con el de las acciones; CRUD con contexto
+`void` puede combinarse con acciones que sí lo requieren. `routes` conserva los
+metadatos de las colecciones, y el controlador de acciones administra sus rutas.
+
+`rest.jsonResponse(allocator, status, value)` y
+`rest.errorResponse(allocator, status, code, message)` permiten construir respuestas
+con la misma representación JSON; sus cuerpos pertenecen al allocator recibido.
+
+El servicio de caja de Supermercado utiliza esta composición para abrir, modificar,
+consultar y cerrar carritos. Sus tablas operativas solo admiten GET por CRUD; precios
+y promociones permiten incorporar versiones sin editar las anteriores. El servicio
+y su SQL pertenecen al consumidor; el framework no conoce esas operaciones.
 
 ### Validación civil de Fecha
 

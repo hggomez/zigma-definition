@@ -1,6 +1,6 @@
 //! Composición del sistema: metadatos normalizados y tipos derivados de entidades.
 //! Reutiliza la validación y normalización de records.zig y entities.zig.
-//! Row, Patch y Filters consumen la misma información.
+//! Row, Key, Patch y Filters consumen la misma información.
 
 const std = @import("std");
 const records = @import("records.zig");
@@ -59,6 +59,15 @@ pub fn Framework(comptime type_defs: anytype, comptime registrations: anytype) t
         /// Fila completa sin defaults; las PK son obligatorias aunque el record admita null.
         pub fn Row(comptime entity: []const u8) type {
             return @field(registrations, checkedEntity(entity)).Type;
+        }
+
+        /// Clave primaria completa: conserva los tipos no-null y no admite omisiones.
+        pub fn Key(comptime entity: []const u8) type {
+            const definition = entityInfo(entity);
+            var types: [definition.pk.len]type = undefined;
+            for (definition.pk, 0..) |name, i| types[i] = @FieldType(Row(entity), name);
+            const frozen = types;
+            return @Struct(.auto, null, &definition.pk, &frozen, &@splat(.{}));
         }
 
         /// Modificación parcial: omitir un campo es distinto de asignarle null.

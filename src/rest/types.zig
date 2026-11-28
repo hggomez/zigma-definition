@@ -26,7 +26,7 @@ pub const Response = struct {
 /// El despacho es código generado y no recorre este array.
 pub const Route = struct {
     path: []const u8,
-    methods: [4]Method = .{ .GET, .POST, .PUT, .DELETE },
+    methods: []const Method = &.{ .GET, .POST, .PUT, .DELETE },
 };
 
 /// Parámetro PostgreSQL validado. null de Zig representa SQL NULL;
@@ -58,6 +58,7 @@ pub const QueryResult = struct {
 pub const RepositoryError = error{
     OutOfMemory,
     Conflict,
+    SerializationFailure,
     Unavailable,
     DatabaseError,
 };

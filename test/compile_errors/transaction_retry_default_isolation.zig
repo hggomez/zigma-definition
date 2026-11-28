@@ -1,0 +1,4 @@
+const fixture = @import("fixtures/transaction_options.zig");
+export fn entry() void {
+    fixture.run(.{ .max_attempts = 3 });
+}

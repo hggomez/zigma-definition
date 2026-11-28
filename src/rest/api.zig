@@ -30,14 +30,42 @@ pub const Config = types.Config;
 pub const BusinessRuleViolation = validation.BusinessRuleViolation;
 pub const BusinessValidator = validation.BusinessValidator;
 pub const defineBusinessValidators = validation.defineBusinessValidators;
+pub const jsonResponse = responses.jsonResponse;
+pub const errorResponse = responses.errorResponse;
+pub const ComposeApi = @import("compose.zig").ComposeApi;
 
-fn routeList(comptime entity_defs: anytype) [@typeInfo(@TypeOf(entity_defs)).@"struct".field_names.len]Route {
+fn routeList(comptime entity_defs: anytype, comptime options: anytype) [@typeInfo(@TypeOf(entity_defs)).@"struct".field_names.len]Route {
     // Los nombres de entidades y el tamaño del array se conocen en compilación;
     // no hace falta registrar rutas al arrancar ni usar reflexión en runtime.
     const names = @typeInfo(@TypeOf(entity_defs)).@"struct".field_names;
     var result: [names.len]Route = undefined;
-    inline for (names, 0..) |name, index| result[index] = .{ .path = "/api/" ++ name };
+    inline for (names, 0..) |name, index| result[index] = .{ .path = "/api/" ++ name, .methods = methodsFor(name, options) };
     return result;
+}
+
+fn methodsFor(comptime entity: []const u8, comptime options: anytype) []const Method {
+    if (@hasField(@TypeOf(options), "methods") and @hasField(@TypeOf(options.methods), entity))
+        return @field(options.methods, entity);
+    return &.{ .GET, .POST, .PUT, .DELETE };
+}
+
+fn checkPolicies(comptime model_info: anytype, comptime options: anytype) void {
+    for (@typeInfo(@TypeOf(options)).@"struct".field_names) |name| {
+        if (!std.mem.eql(u8, name, "methods"))
+            @compileError("REST API options: unknown property '" ++ name ++ "'");
+    }
+    if (!@hasField(@TypeOf(options), "methods")) return;
+    for (@typeInfo(@TypeOf(options.methods)).@"struct".field_names) |entity| {
+        if (!@hasField(@TypeOf(model_info), entity))
+            @compileError("REST method policy '" ++ entity ++ "': unknown entity");
+        const methods = methodsFor(entity, options);
+        for (methods, 0..) |method, i| {
+            if (method == .other) @compileError("REST method policy '" ++ entity ++ "': unsupported method");
+            for (methods[0..i]) |previous| {
+                if (previous == method) @compileError("REST method policy '" ++ entity ++ "': duplicate method " ++ @tagName(method));
+            }
+        }
+    }
 }
 
 /// `Api` es una fábrica de tipos comptime: no crea ahora un objeto API, sino el
@@ -54,9 +82,15 @@ pub fn Api(
     // Las entidades omitidas no tienen ninguna rama de validación de negocio.
     comptime validators: anytype,
 ) type {
+    return ApiWithOptions(Model, codecs, validators, .{});
+}
+
+/// Políticas HTTP por entidad; no restringen el uso interno del repositorio.
+pub fn ApiWithOptions(comptime Model: type, comptime codecs: anytype, comptime validators: anytype, comptime options: anytype) type {
     // Framework ya comprobó las entidades y resolvió la nulabilidad efectiva.
     // REST consume esos mismos metadatos sin reinterpretar el contrato.
     const model_info = Model.info;
+    checkPolicies(model_info, options);
     const checked_validators = defineBusinessValidators(Model, validators);
 
     domain_codecs.checkModelCodecs(Model, codecs);
@@ -72,8 +106,8 @@ pub fn Api(
 
         // Los metadatos de rutas son una constante comptime y se pueden inspeccionar
         // sin construir `Self`. Contienen una ruta `/api/<entity>` por entidad
-        // y los cuatro métodos CRUD permitidos.
-        pub const routes = routeList(model_info);
+        // y los métodos habilitados por su política.
+        pub const routes = routeList(model_info, options);
 
         // A diferencia del schema, la configuración es estado de runtime: el mismo
         // tipo API generado puede instanciarse con distintos límites de cuerpo de solicitud.
@@ -183,6 +217,10 @@ pub fn Api(
             // Como `entity_name` se conoce en comptime, esto selecciona la definición
             // concreta de entidad sin buscar en un mapa de runtime.
             const entity = @field(model_info, entity_name);
+
+            const allowed = comptime methodsFor(entity_name, options);
+            if (std.mem.indexOfScalar(Method, allowed, request.method) == null)
+                return responses.errorResponse(response_allocator, 405, "method_not_allowed", "Method not allowed");
 
             const filters = requests.decodeFilters(scratch_allocator, entity, codecs, query) catch |err|
                 return responses.requestValidationResponse(response_allocator, err);

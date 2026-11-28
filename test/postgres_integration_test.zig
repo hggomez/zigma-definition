@@ -5,6 +5,10 @@ const postgres_ddl = @import("zigma_postgres_ddl");
 const postgres_executor_ddl = @import("zigma_postgres_executor_ddl");
 const postgres_libpq = @import("zigma_postgres_libpq");
 
+test {
+    _ = @import("postgres_transaction_integration_test.zig");
+}
+
 const type_mappings = postgres_ddl.defineTypeMappings(zigma.merge(.{
     postgres_ddl.common_type_mappings,
     .{

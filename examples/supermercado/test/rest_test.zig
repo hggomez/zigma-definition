@@ -1,10 +1,12 @@
-//! Contrato HTTP del CRUD; las operaciones transaccionales de caja pertenecen a otra etapa.
+//! Codecs y validadores por fila, ejercitados mediante un CRUD privado de esta suite.
+//! La política de la API pública se prueba en cashier_policy_test y cashier_test.py.
 const std = @import("std");
 const rest = @import("zigma_rest");
 const contract = @import("supermercado");
 const application = @import("application_rest");
 const fixture = @import("fixtures/validation_repository.zig");
 const allocator = std.testing.allocator;
+const CrudApi = rest.Api(contract.Model, application.codecs, application.business_validators);
 
 fn Repository(comptime entity: []const u8) type {
     return fixture.Repository(@typeInfo(@TypeOf(@field(contract.Model.info, entity).fields)).@"struct".field_names);
@@ -25,18 +27,18 @@ fn expectCode(response: rest.Response, status: u16, code: []const u8) !void {
 
 fn expectPostRejected(comptime entity: []const u8, body: []const u8, code: []const u8) !void {
     var repository = Repository(entity){};
-    var api = application.Api.init(.{});
+    var api = CrudApi.init(.{});
     const response = try api.handle(allocator, &repository, request(.POST, "/api/" ++ entity, body), {});
     defer allocator.free(response.body);
     try expectCode(response, 422, code);
     try std.testing.expect(repository.insert_calls == 0 and repository.select_calls == 0);
 }
 
-test "la API publica las ocho rutas CRUD con contexto void y codecs para todos los dominios" {
-    try std.testing.expect(application.Api.ValidationContext == void);
-    try std.testing.expect(application.Api.routes.len == 8);
+test "el CRUD de pruebas deriva ocho rutas y vincula los codecs y validadores de dominio" {
+    try std.testing.expect(CrudApi.ValidationContext == void);
+    try std.testing.expect(CrudApi.routes.len == 8);
     inline for (@typeInfo(@TypeOf(contract.Model.info)).@"struct".field_names, 0..) |name, i| {
-        try std.testing.expectEqualStrings("/api/" ++ name, application.Api.routes[i].path);
+        try std.testing.expectEqualStrings("/api/" ++ name, CrudApi.routes[i].path);
     }
     inline for (@typeInfo(@TypeOf(contract.type_defs)).@"struct".field_names) |name| {
         try std.testing.expect(@TypeOf(@field(application.codecs, name)) == rest.Codec);
@@ -119,7 +121,7 @@ test "POST permite filas válidas en las ocho entidades y conserva los opcionale
         .{ "tickets_productos", "{\"id_ticket\":1,\"id_producto\":1,\"cantidad\":3,\"precio_unitario\":199,\"importe_descuento\":0}" },
     }) |case| {
         var repository = Repository(case[0]){};
-        var api = application.Api.init(.{});
+        var api = CrudApi.init(.{});
         const response = try api.handle(allocator, &repository, request(.POST, "/api/" ++ case[0], case[1]), {});
         defer allocator.free(response.body);
         try std.testing.expect(response.status == 201 and repository.insert_calls == 1);
@@ -158,7 +160,7 @@ test "el CRUD acepta los tres estados declarados y rechaza estados desconocidos"
         const body = try std.fmt.allocPrint(allocator, "{{\"id\":1,\"fecha_inicio\":\"2026-11-12T12:00:00.000Z\",\"estado\":\"{s}\"}}", .{state});
         defer allocator.free(body);
         var repository = Repository("carritos"){};
-        var api = application.Api.init(.{});
+        var api = CrudApi.init(.{});
         const response = try api.handle(allocator, &repository, request(.POST, "/api/carritos", body), {});
         defer allocator.free(response.body);
         try std.testing.expect(response.status == 201);
@@ -177,7 +179,7 @@ test "los tickets rechazan totales negativos y renglones con importes incoherent
 
 test "PUT combina el patch con la fila almacenada y evita escribir si el descuento supera el bruto" {
     var repository = Repository("tickets_productos"){ .rows = &.{&.{ "1", "1", "3", "100", "250" }} };
-    var api = application.Api.init(.{});
+    var api = CrudApi.init(.{});
     const response = try api.handle(allocator, &repository, request(.PUT, "/api/tickets_productos?id_ticket=1&id_producto=1", "{\"cantidad\":2}"), {});
     defer allocator.free(response.body);
     try expectCode(response, 422, "invalid_ticket_line");
@@ -186,7 +188,7 @@ test "PUT combina el patch con la fila almacenada y evita escribir si el descuen
 
 test "las fechas inválidas en el cuerpo o los filtros devuelven 400 sin consultar ni escribir" {
     var repository = Repository("productos_precios"){};
-    var api = application.Api.init(.{});
+    var api = CrudApi.init(.{});
     const post = try api.handle(allocator, &repository, request(.POST, "/api/productos_precios", "{\"id\":1,\"id_producto\":1,\"vigencia_desde\":\"2025-02-29T00:00:00.000Z\",\"precio\":100}"), {});
     defer allocator.free(post.body);
     const get = try api.handle(allocator, &repository, request(.GET, "/api/productos_precios?vigencia_desde=infinity", ""), {});
@@ -197,7 +199,7 @@ test "las fechas inválidas en el cuerpo o los filtros devuelven 400 sin consult
 
 test "GET devuelve centavos enteros e instantes UTC normalizados desde las filas PostgreSQL" {
     var repository = Repository("productos_precios"){ .rows = &.{&.{ "1", "1", "2026-11-12 09:30:00.12-03", "199" }} };
-    var api = application.Api.init(.{});
+    var api = CrudApi.init(.{});
     const response = try api.handle(allocator, &repository, request(.GET, "/api/productos_precios", ""), {});
     defer allocator.free(response.body);
     try std.testing.expect(response.status == 200 and repository.deinit_calls == 1);

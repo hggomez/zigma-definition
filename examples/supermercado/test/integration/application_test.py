@@ -233,7 +233,7 @@ class ApplicationTest(unittest.TestCase):
 
     @unittest.skipUnless(CONFIG.liquibase and CONFIG.with_libpq, "Requiere --liquibase, libpq y Docker")
     def test_real_migrations_crud_relations_and_persistence(self):
-        """Liquibase crea el MER y el runtime persiste CRUD, restricciones y fechas al reiniciar."""
+        """Liquibase crea el MER y persiste catálogo caja restricciones y fechas al reiniciar."""
         self.succeeds("--prefix", str(self.prefix), native=True)
         backend = self.prefix / "bin/supermercado-backend"
         launcher = self.prefix / "bin/supermercado-launcher"
@@ -299,26 +299,34 @@ class ApplicationTest(unittest.TestCase):
         self.assertEqual(http("GET", "/frontend.wasm", port=frontend_port)[:8], b"\x00asm\x01\x00\x00\x00")
         http("POST", "/api/productos", {"id": 1, "nombre": "Yerba", "descripcion": "Paquete"}, 201)
         http("POST", "/api/productos", {"id": 2, "nombre": "Arroz", "descripcion": "Bolsa"}, 201)
-        price = {"id": 1, "id_producto": 1, "vigencia_desde": "2026-11-12T12:30:00.120Z", "precio": 199}
-        http("POST", "/api/productos_precios", price, 201)
-        http("POST", "/api/productos_precios", {**price, "id": 2, "id_producto": 2}, 201)
-        http("POST", "/api/productos_precios", {**price, "id": 3}, 409)
-        http("POST", "/api/productos_precios", {**price, "id": 4, "precio": 0}, 422)
-        promotion = {"id": 1, "id_producto": 1, "vigencia_desde": price["vigencia_desde"], "cantidad_llevar": 3, "descuento_porcentaje": 10, "activo": True}
+        # Las versiones inmediatas reciben la fecha del servidor; las futuras conservan la explícita.
+        price = json.loads(http("POST", "/api/productos_precios", {"id":1,"id_producto":1,"precio":199}, 201))
+        http("POST", "/api/productos_precios", {"id":2,"id_producto":2,"precio":350}, 201)
+        future_price = {"id":3,"id_producto":1,"precio":210,"vigencia_desde":"2099-01-01T00:00:00.000Z"}
+        http("POST", "/api/productos_precios", future_price, 201)
+        http("POST", "/api/productos_precios", {**future_price,"id":4}, 409)
+        http("POST", "/api/productos_precios", {**future_price,"id":5,"precio":0}, 422)
+        promotion = {"id":1,"id_producto":1,"cantidad_llevar":3,"descuento_porcentaje":10,"activo":True}
         http("POST", "/api/descuentos_cantidad", promotion, 201)
-        http("POST", "/api/descuentos_cantidad", {**promotion, "id": 2, "id_producto": 2}, 201)
-        cart = {"id": 1, "fecha_inicio": price["vigencia_desde"], "estado": "abierto"}
-        http("POST", "/api/carritos", cart, 201)
-        http("POST", "/api/carritos", {**cart, "id": 2}, 201)
-        detail = {"id_carrito": 1, "id_producto": 1, "cantidad": 3, "id_precio": 1, "id_descuento": 1}
-        http("POST", "/api/productos_carritos", detail, 201)
-        http("POST", "/api/productos_carritos", {**detail, "id_carrito": 2, "id_precio": 2}, 409)
-        http("POST", "/api/productos_carritos", {**detail, "id_carrito": 2, "id_descuento": 2}, 409)
-        self.assertEqual(len(json.loads(http("GET", "/api/productos_carritos"))), 1)
-        ticket = {"id": 1, "id_carrito": 1, "fecha_emision": price["vigencia_desde"], "total": 537}
-        http("POST", "/api/tickets", ticket, 201)
-        http("POST", "/api/tickets", {**ticket, "id": 2}, 409)
-        http("POST", "/api/tickets_productos", {"id_ticket": 1, "id_producto": 1, "cantidad": 3, "precio_unitario": 199, "importe_descuento": 60}, 201)
+        http("POST", "/api/descuentos_cantidad", {**promotion,"id":2,"id_producto":2}, 201)
+        cart = json.loads(http("POST", "/api/caja/carritos", {}, 201))["carrito"]["id"]
+        other_cart = json.loads(http("POST", "/api/caja/carritos", {}, 201))["carrito"]["id"]
+        http("POST", f"/api/caja/carritos/{cart}/items", {"id_producto":1,"cantidad":3})
+        # Las FK también protegen las escrituras SQL directas del fixture privado.
+        for price_id, promotion_id in ((2,1),(1,2)):
+            conflict = subprocess.run(["docker","exec",container,"psql","-U","postgres","-d","supermercado",
+                                       "-v","ON_ERROR_STOP=1","-c",
+                                       f"INSERT INTO productos_carritos VALUES ({other_cart},1,1,{price_id},{promotion_id})"],
+                                      capture_output=True,text=True,timeout=15)
+            self.assertNotEqual(conflict.returncode,0)
+            self.assertIn("foreign key constraint",conflict.stderr)
+        self.assertEqual(len(json.loads(http("GET", "/api/productos_carritos"))),1)
+        receipt = json.loads(http("POST", f"/api/caja/carritos/{cart}/cerrar", {}, 201))
+        ticket = receipt["ticket"]
+        self.assertEqual(ticket["total"],537)
+        self.assertEqual(json.loads(http("POST", f"/api/caja/carritos/{cart}/cerrar", {})),receipt)
+        for entity in ("carritos","productos_carritos","tickets","tickets_productos"):
+            http("POST", "/api/"+entity, {}, 405)
         http("POST", "/api/clientes", {"id": 1, "nombre": "Ana"}, 201)
         http("PUT", "/api/clientes?id=1", {"nombre": "Ana María"})
         http("DELETE", "/api/clientes?id=1")
@@ -327,10 +335,12 @@ class ApplicationTest(unittest.TestCase):
         stop(process)
         start()
         self.assertEqual(json.loads(http("GET", "/api/productos_precios?id=1"))[0], price)
-        stored_ticket = json.loads(http("GET", "/api/tickets?id=1"))[0]
-        self.assertEqual(stored_ticket, {**ticket, "id_cliente": None})
+        stored_ticket = json.loads(http("GET", f"/api/tickets?id={ticket['id']}"))[0]
+        self.assertEqual(stored_ticket, ticket)
+        self.assertIsNone(stored_ticket["id_cliente"])
         count = subprocess.check_output(["docker", "exec", container, "psql", "-U", "postgres", "-d", "supermercado", "-Atc", "SELECT count(*) FROM databasechangelog"], text=True)
-        self.assertEqual(int(count.strip()), 1, "El segundo arranque no debe repetir el baseline")
+        expected_changes = len(list((self.application / "db/changes").glob("*.sql")))
+        self.assertEqual(int(count.strip()), expected_changes, "El segundo arranque no debe repetir changesets")
 
 
 if __name__ == "__main__":

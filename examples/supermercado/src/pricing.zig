@@ -16,8 +16,6 @@ pub const CalculationError = error{
     AmountOverflow,
 };
 
-/// Devuelve una copia de la fila elegida; sus strings siguen perteneciendo al llamador.
-/// Las versiones deben respetar la UK (id_producto, vigencia_desde) del modelo.
 pub fn selectPrice(
     versions: []const contract.ProductoPrecio,
     product_id: i64,
@@ -26,7 +24,6 @@ pub fn selectPrice(
     return (try selectVersion(contract.ProductoPrecio, versions, product_id, opened_at)) orelse error.PriceNotFound;
 }
 
-/// Se selecciona antes de consultar activo: una desactivación reemplaza al estado anterior.
 pub fn selectPromotion(
     versions: []const contract.DescuentoCantidad,
     product_id: i64,
@@ -55,7 +52,6 @@ fn selectVersion(
     return selected;
 }
 
-/// Acepta solamente el formato UTC canónico acordado y fechas gregorianas existentes.
 fn validateInstant(value: []const u8) error{InvalidInstant}!void {
     _ = @import("instant").parseCanonical(value) catch return error.InvalidInstant;
 }
@@ -69,7 +65,6 @@ pub fn calculateLine(
 ) CalculationError!LineAmounts {
     if (quantity <= 0) return error.InvalidQuantity;
     if (unit_price <= 0) return error.InvalidPrice;
-    // El producto de dos i64 positivos cabe en i128; se comprueba antes de estrecharlo.
     const gross_wide = @as(i128, quantity) * unit_price;
     if (gross_wide > std.math.maxInt(i64)) return error.AmountOverflow;
     const gross: i64 = @intCast(gross_wide);

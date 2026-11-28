@@ -74,6 +74,74 @@ pub fn addSteps(b: *std.Build, framework: *std.Build.Dependency, artifacts: appl
     const frontend_step = b.step("test-frontend", "Probar catálogo y CRUD del frontend WASM (Node)");
     frontend_step.dependOn(&frontend.step);
 
+    const policy_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("test/cashier_policy_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "zigma_rest", .module = framework.module("zigma_rest") },
+            .{ .name = "application_rest", .module = application_rest },
+        },
+    }) });
+    const policy = b.step("test-cashier-policy", "Probar protección del CRUD público y contexto de caja");
+    policy.dependOn(&b.addRunArtifact(policy_tests).step);
+    all.dependOn(policy);
+
+    // Módulos privados de prueba: ejercitan el servicio y su frontera HTTP sin
+    // agregar exports a la aplicación ni modificar el wiring de producción.
+    const cashier_module = b.createModule(.{
+        .root_source_file = b.path("src/cashier.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const cashier_http_module = b.createModule(.{
+        .root_source_file = b.path("src/cashier_http.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    var dependencies = application_rest.import_table.iterator();
+    while (dependencies.next()) |entry| {
+        cashier_module.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        cashier_http_module.addImport(entry.key_ptr.*, entry.value_ptr.*);
+    }
+    const typed_imports: []const std.Build.Module.Import = &.{
+        .{ .name = "supermercado", .module = contract },
+        .{ .name = "postgres", .module = postgres },
+        .{ .name = "zigma_postgres_crud", .module = framework.module("zigma_postgres_crud") },
+        .{ .name = "zigma_rest", .module = framework.module("zigma_rest") },
+        .{ .name = "application_rest", .module = application_rest },
+        .{ .name = "cashier", .module = cashier_module },
+        .{ .name = "cashier_http", .module = cashier_http_module },
+    };
+    const typed = b.step("test-cashier-typed", "Probar la migración de caja y publicación a la API tipada (sin servicios)");
+    inline for (.{
+        .{ "test-postgres-codecs", "test/postgres_codec_test.zig", "Probar codecs PostgreSQL de importe e instante" },
+        .{ "test-cashier-typed-service", "test/cashier_typed_test.zig", "Probar caja con una sesión tipada prestada" },
+        .{ "test-cashier-typed-http", "test/cashier_typed_http_test.zig", "Probar HTTP y publicación sin acceso a la conexión" },
+        .{ "test-cashier-errors", "test/cashier_error_test.zig", "Probar la traducción de errores del repositorio tipado a HTTP" },
+        .{ "test-cashier-serializable", "test/cashier_serializable_test.zig", "Probar aislamiento y reintentos de caja y publicación" },
+    }) |suite| {
+        const binary = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(suite[1]),
+            .target = target,
+            .optimize = optimize,
+            .imports = typed_imports,
+        }) });
+        const step = b.step(suite[0], suite[2]);
+        step.dependOn(&b.addRunArtifact(binary).step);
+        typed.dependOn(step);
+    }
+    all.dependOn(typed);
+
+    const cashier_tests = b.addSystemCommand(&.{"python3"});
+    cashier_tests.addFileArg(b.path("test/integration/cashier_test.py"));
+    cashier_tests.addArg(b.graph.zig_exe);
+    cashier_tests.addArg("--framework-root");
+    cashier_tests.addDirectoryArg(framework.path("."));
+    cashier_tests.addPassthruArgs();
+    cashier_tests.has_side_effects = true;
+    b.step("test-cashier-postgres", "Probar caja, rollback y dos backends concurrentes (Docker, Liquibase y libpq)").dependOn(&cashier_tests.step);
+
     const application_tests = b.addSystemCommand(&.{"python3"});
     application_tests.addFileArg(b.path("test/integration/application_test.py"));
     application_tests.addArg(b.graph.zig_exe);
